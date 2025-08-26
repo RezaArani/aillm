@@ -137,16 +137,22 @@ func (llm *LLMContainer) Init() error {
 //   - string: detected Language by LLM Model.
 //   - error: An error if the query fails or if essential components are missing.
 
+// GetQueryLanguage detects user query language with optimized client reuse
 func (llm *LLMContainer) GetQueryLanguage(Query, sessionId string, languageChannel chan<- string) (string, TokenUsage, error) {
-	llmclient, err := llm.LLMClient.NewLLMClient()
 	tokenReport := TokenUsage{}
+
+	// Early return for empty queries
+	if strings.TrimSpace(Query) == "" {
+		return "English", tokenReport, nil
+	}
+
+	llmclient, err := llm.LLMClient.NewLLMClient()
 	if err != nil {
 		return "", tokenReport, err
 	}
 
 	langResponse, langErr := llmclient.GenerateContent(context.TODO(),
 		[]llms.MessageContent{
-
 			llms.TextParts(llms.ChatMessageTypeHuman, `What language is "`+Query+`" in? Say just it in one word without "." and just return "NONE" if you can't detect it.`),
 		},
 		llms.WithStreamingFunc(func(ctx context.Context, chunk []byte) error {
@@ -157,57 +163,75 @@ func (llm *LLMContainer) GetQueryLanguage(Query, sessionId string, languageChann
 	if langErr != nil {
 		return "", tokenReport, langErr
 	}
-	language := langResponse.Choices[0].Content
-	switch strings.ToLower(language) {
-	case "none":
-		language = "English"
-	case "portuguese":
-		language = "European Portuguese (pt-PT)"
-	case "pt":
-		language = "European Portuguese (pt-PT)"
-	}
-	return language, tokenReport, nil
 
+	language := langResponse.Choices[0].Content
+	language = llm.normalizeLanguage(language)
+	return language, tokenReport, nil
 }
+
+// normalizeLanguage normalizes detected language strings
+func (llm *LLMContainer) normalizeLanguage(language string) string {
+	switch strings.ToLower(strings.TrimSpace(language)) {
+	case "none", "":
+		return "English"
+	case "portuguese", "pt":
+		return "European Portuguese (pt-PT)"
+	default:
+		return language
+	}
+}
+
+// setupResponseLanguage optimized to avoid redundant language detection calls
 func (llm *LLMContainer) setupResponseLanguage(Query, SessionId string, languageChannel chan<- string) (languageCapabilityDetectionFunction, languageCapabilityDetectionText string, LanguageDetectionTokens TokenUsage) {
+	// Initialize userLanguage map if needed
 	if llm.userLanguage == nil {
 		llm.userLanguage = make(map[string]string)
 	}
-	if llm.userLanguage[SessionId] == "" {
 
-		userQueryLanguage, queryLanguageDetectionTokens, detectionError := llm.GetQueryLanguage(Query, SessionId, languageChannel)
-		LanguageDetectionTokens = queryLanguageDetectionTokens
-		if detectionError == nil && userQueryLanguage != "NONE" {
-			llm.userLanguage[SessionId] = userQueryLanguage
-		}
-		if detectionError != nil || llm.userLanguage[SessionId] == "" {
-			//unable to detect language
-			languageCapabilityDetectionFunction = `{language} = detect_language("` + Query + `") without mentionning in response.`
-			languageCapabilityDetectionText = "{language}"
-		} else {
-			// language detected, will be saved for the session.
-			languageCapabilityDetectionFunction = ""
-			languageCapabilityDetectionText = llm.userLanguage[SessionId]
-		}
-	} else {
+	// Check if language is already cached for this session
+	if cachedLanguage, exists := llm.userLanguage[SessionId]; exists && cachedLanguage != "" {
+		// Use cached language
 		languageCapabilityDetectionFunction = ""
-		languageCapabilityDetectionText = llm.userLanguage[SessionId]
+		languageCapabilityDetectionText = cachedLanguage
 
+		// Send to channel asynchronously if needed
+		if languageChannel != nil && SessionId != "" {
+			go llm.sendLanguageToChannel(languageChannel, cachedLanguage)
+		}
+		return languageCapabilityDetectionFunction, languageCapabilityDetectionText, LanguageDetectionTokens
 	}
-	if languageChannel != nil && SessionId != "" {
-		go func() {
-			defer func() {
-				if r := recover(); r != nil {
-					// ok = false
-					log.Printf("sending language to closed channel, panic recovered: %v\n", r)
-				}
-			}()
-			languageChannel <- llm.userLanguage[SessionId]
-		}()
 
+	// Language not cached, detect it
+	userQueryLanguage, queryLanguageDetectionTokens, detectionError := llm.GetQueryLanguage(Query, SessionId, languageChannel)
+	LanguageDetectionTokens = queryLanguageDetectionTokens
+
+	if detectionError == nil && userQueryLanguage != "NONE" {
+		// Cache the detected language for future use
+		llm.userLanguage[SessionId] = userQueryLanguage
+		languageCapabilityDetectionFunction = ""
+		languageCapabilityDetectionText = userQueryLanguage
+	} else {
+		// Unable to detect language, use fallback
+		languageCapabilityDetectionFunction = `{language} = detect_language("` + Query + `") without mentionning in response.`
+		languageCapabilityDetectionText = "{language}"
 	}
+
+	// Send to channel asynchronously if needed
+	if languageChannel != nil && SessionId != "" && llm.userLanguage[SessionId] != "" {
+		go llm.sendLanguageToChannel(languageChannel, llm.userLanguage[SessionId])
+	}
+
 	return languageCapabilityDetectionFunction, languageCapabilityDetectionText, LanguageDetectionTokens
+}
 
+// sendLanguageToChannel safely sends language info to channel with panic recovery
+func (llm *LLMContainer) sendLanguageToChannel(languageChannel chan<- string, language string) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("sending language to closed channel, panic recovered: %v\n", r)
+		}
+	}()
+	languageChannel <- language
 }
 
 // AskLLM processes a user query and retrieves an AI-generated response using Retrieval-Augmented Generation (RAG).
@@ -230,8 +254,8 @@ func (llm *LLMContainer) AskLLM(Query string, options ...LLMCallOption) (LLMResu
 
 	result := LLMResult{}
 	totalTokens := 0
-	// Retrieve memory for the session
 
+	// Parse options once
 	o := LLMCallOptions{}
 	for _, opt := range options {
 		opt(&o)
@@ -245,11 +269,24 @@ func (llm *LLMContainer) AskLLM(Query string, options ...LLMCallOption) (LLMResu
 		brieflyText = ""
 	}
 
-	SecurityCheckTokens := TokenUsage{}
+	// Early validation to avoid unnecessary work
+	if llm.LLMClient == nil {
+		return result, errors.New("missing llm client")
+	}
+	if llm.Embedder == nil && o.ExactPrompt == "" {
+		return result, errors.New("missing embedding model")
+	}
 
+	// Initialize LLM client once
+	llmclient, err := llm.LLMClient.NewLLMClient()
+	if err != nil {
+		return result, err
+	}
+
+	// Security check (optimized to run early)
+	SecurityCheckTokens := TokenUsage{}
 	if !o.ignoreSecurityCheck && o.ExactPrompt == "" {
 		var isSecure bool
-		var err error
 		var warning string
 		isSecure, SecurityCheckTokens, warning, err = llm.IsQuerySafe(Query, o.debug)
 		if err != nil {
@@ -260,45 +297,53 @@ func (llm *LLMContainer) AskLLM(Query string, options ...LLMCallOption) (LLMResu
 				result.Warning = warning
 			}
 			return result, errors.New("query is not secure")
-
 		}
 		if warning != "" {
 			result.Warning = warning
 		}
 	}
+
+	// Prepare common variables
 	maxWordsPrompt := ""
 	if o.maxWords > 0 {
 		maxWordsPrompt = "\n- You should answer in " + strconv.Itoa(o.maxWords) + " words or less."
 	}
+
 	result.addAction("Start Calling LLM", o.ActionCallFunc)
+
+	// Optimized memory retrieval
 	memoryStr := ""
 	KNNMemoryStr := ""
 	MemorySummary := ""
 	exists := false
 	var memoryData []MemoryData
 	var persistentMemoryHistory []schema.Document
-	if o.SessionID != "" {
 
+	if o.SessionID != "" {
 		if !o.PersistentMemory {
 			mem, smExists := llm.MemoryManager.GetMemory(o.SessionID)
-			for _, memoryItem := range mem.Questions {
-				KNNMemoryStr += "\n" + memoryItem.Question
+			// Optimized string building for memory
+			if smExists && len(mem.Questions) > 0 {
+				var memoryBuilder strings.Builder
+				for _, memoryItem := range mem.Questions {
+					memoryBuilder.WriteString("\n")
+					memoryBuilder.WriteString(memoryItem.Question)
+				}
+				KNNMemoryStr = memoryBuilder.String()
+				memoryData = mem.Questions
 			}
-			memoryData = mem.Questions
-
 			exists = smExists
 		} else {
-			// gget memory data:
 			lastQuery := MemoryData{}
 			usermemory := Memory{}
 			lastQuery, usermemory, memoryStr, persistentMemoryHistory, _ = llm.PersistentMemoryManager.GetMemory(o.SessionID, Query)
 			MemorySummary = usermemory.Summary
-			KNNMemoryStr += lastQuery.Question
+			KNNMemoryStr = lastQuery.Question
 		}
 	}
+
 	ctx := context.Background()
 	memoryAddAllowed := false
-	llmclient, err := llm.LLMClient.NewLLMClient()
 	var msgs []llms.MessageContent
 	hasRag := false
 	var resDocs []schema.Document
@@ -323,137 +368,92 @@ func (llm *LLMContainer) AskLLM(Query string, options ...LLMCallOption) (LLMResu
 
 `
 	}
+	// Add AI assistant's character/personality setting (defined early for use throughout function)
+	character := ""
+	if o.character != "" {
+		character = o.character
+	} else {
+		character = llm.Character
+	}
+	if character == "" {
+		character = "an AI assistant"
+	}
+
 	// check exact prompt provided or not
 	if o.ExactPrompt == "" {
-		// Check if LLM client is available
+		// Skip vector search if tools are available - tools will handle the query directly
+		skipVectorSearch := len(o.Tools.Tools) > 0
 
-		if llm.LLMClient == nil {
-			return result, errors.New("missing llm client")
-		}
-		// Check if embedding model is available
-
-		if llm.Embedder == nil {
-			return result, errors.New("missing embedding model")
-		} else {
+		if !skipVectorSearch {
 			// Initialize embedding model if not already initialized
-
 			if !llm.Embedder.initialized() {
 				llm.InitEmbedding()
 			}
-		}
-		// Initialize the LLM client for processing
-		result.addAction("Vector Search Start", o.ActionCallFunc)
 
-		if err != nil {
-			return result, err
-		}
-		// Add AI assistant's character/personality setting
-		character := ""
-		if o.character != "" {
-			character = o.character
-		} else {
-			character = llm.Character
-		}
-		if character == "" {
-			character = "an AI assistant"
-		}
-		// Construct the query prefix for the embedding store
-		KNNPrefix := "context:"
-		if o.getEmbeddingPrefix() != "" {
-			KNNPrefix += o.getEmbeddingPrefix() + ":"
-		}
-		if o.Index == "" {
-			o.searchAll = true
-		}
-		if o.searchAll {
-			// o.Prefix =
-			KNNPrefix = "all:"
+			result.addAction("Vector Search Start", o.ActionCallFunc)
+			// Construct the query prefix for the embedding store
+			KNNPrefix := "context:"
 			if o.getEmbeddingPrefix() != "" {
 				KNNPrefix += o.getEmbeddingPrefix() + ":"
 			}
-
-		} else {
-			KNNPrefix += o.Index + ":"
-			if o.Language == "" {
-				if llm.FallbackLanguage != "" {
-					o.Language = llm.FallbackLanguage
-				}
+			if o.Index == "" {
+				o.searchAll = true
 			}
+			if o.searchAll {
+				// o.Prefix =
+				KNNPrefix = "all:"
+				if o.getEmbeddingPrefix() != "" {
+					KNNPrefix += o.getEmbeddingPrefix() + ":"
+				}
 
-		}
-		// Issue with forced language. Interference with vector search index!!!! Will be fixed in the future.
-		if o.Language != "" && !o.ForceLanguage {
-			KNNPrefix += o.Language + ":"
-		}
-		KNNQuery := Query
+			} else {
+				KNNPrefix += o.Index + ":"
+				if o.Language == "" {
+					if llm.FallbackLanguage != "" {
+						o.Language = llm.FallbackLanguage
+					}
+				}
 
-		// Append past session queries to provide context
-		if KNNMemoryStr != "" {
-			KNNQuery += "\n" + KNNMemoryStr
-		}
-		// KNNQuery += Query
-
-		/*** Change algorithm to The k-nearest neighbors (KNN) algorithm **/
-		var KNNGetErr error
-		searchAlgorithm := o.SearchAlgorithm
-		if searchAlgorithm == NotDefinedSearch {
-			searchAlgorithm = llm.SearchAlgorithm
-		}
-		if searchAlgorithm != NoSearch {
-			switch searchAlgorithm {
-
-			case SimilaritySearch:
-				// Retrieve related documents using cosine similarity search
-
-				resDocs, KNNGetErr = llm.CosineSimilarity(KNNPrefix, KNNQuery, llm.RagRowCount, llm.ScoreThreshold)
-			case KNearestNeighbors:
-				// Retrieve related documents using KNN search
-				resDocs, KNNGetErr = llm.FindKNN(KNNPrefix, KNNQuery, llm.RagRowCount, llm.ScoreThreshold)
-			case HybridSearch:
-				// Retrieve related documents using hybrid search (vector + lexical)
-				resDocs, KNNGetErr = llm.HybridSearch(KNNPrefix, KNNQuery, llm.RagRowCount, llm.ScoreThreshold, nil)
-			case LexicalSearch:
-				// Retrieve related documents using lexical search only
-				resDocs, KNNGetErr = llm.performLexicalSearchOnly(KNNPrefix, KNNQuery, llm.RagRowCount, llm.ScoreThreshold)
-			case SemanticSearch:
-				// Retrieve related documents using enhanced semantic search
-				resDocs, KNNGetErr = llm.SemanticSearch(KNNPrefix, KNNQuery, llm.RagRowCount, llm.ScoreThreshold)
-			default:
-				return result, errors.New("unknown search algorithm")
 			}
-
-			if KNNGetErr != nil {
-				if !llm.AllowHallucinate && !o.AllowHallucinate {
-					return result, KNNGetErr
-				}
+			// Issue with forced language. Interference with vector search index!!!! Will be fixed in the future.
+			if o.Language != "" && !o.ForceLanguage {
+				KNNPrefix += o.Language + ":"
 			}
-			// Check if relevant documents were retrieved
-			hasRag = len(resDocs) > 0
+			KNNQuery := Query
 
-			if !hasRag && llm.FallbackLanguage != "" && llm.FallbackLanguage != o.Language {
-				searchPrefix := o.getEmbeddingPrefix() + ":" + llm.FallbackLanguage + ":"
-				if o.searchAll {
-					// o.Prefix =
-					searchPrefix = "all:" + o.Prefix + ":" + llm.FallbackLanguage + ":"
-				}
-				switch searchAlgorithm {
-				case SimilaritySearch:
-					resDocs, KNNGetErr = llm.CosineSimilarity(searchPrefix, KNNQuery, llm.RagRowCount, llm.ScoreThreshold)
-				case KNearestNeighbors:
-					resDocs, KNNGetErr = llm.FindKNN(searchPrefix, KNNQuery, llm.RagRowCount, llm.ScoreThreshold)
-				case HybridSearch:
-					resDocs, KNNGetErr = llm.HybridSearch(searchPrefix, KNNQuery, llm.RagRowCount, llm.ScoreThreshold, nil)
-				case LexicalSearch:
-					resDocs, KNNGetErr = llm.performLexicalSearchOnly(searchPrefix, KNNQuery, llm.RagRowCount, llm.ScoreThreshold)
-				case SemanticSearch:
-					resDocs, KNNGetErr = llm.SemanticSearch(searchPrefix, KNNQuery, llm.RagRowCount, llm.ScoreThreshold)
-				default:
-					return result, errors.New("unknown search algorithm")
-				}
+			// Append past session queries to provide context
+			if KNNMemoryStr != "" {
+				KNNQuery += "\n" + KNNMemoryStr
+			}
+			// KNNQuery += Query
+
+			/*** Change algorithm to The k-nearest neighbors (KNN) algorithm **/
+			var KNNGetErr error
+			searchAlgorithm := o.SearchAlgorithm
+			if searchAlgorithm == NotDefinedSearch {
+				searchAlgorithm = llm.SearchAlgorithm
+			}
+			if searchAlgorithm != NoSearch {
+				// Optimized search execution with single algorithm dispatch
+				resDocs, KNNGetErr = llm.executeSearchAlgorithm(searchAlgorithm, KNNPrefix, KNNQuery, llm.RagRowCount, llm.ScoreThreshold)
 
 				if KNNGetErr != nil {
 					if !llm.AllowHallucinate && !o.AllowHallucinate {
 						return result, KNNGetErr
+					}
+				}
+				// Check if relevant documents were retrieved
+				hasRag = len(resDocs) > 0
+
+				// Optimized fallback search
+				if !hasRag && llm.FallbackLanguage != "" && llm.FallbackLanguage != o.Language {
+					searchPrefix := llm.buildFallbackSearchPrefix(o)
+					resDocs, KNNGetErr = llm.executeSearchAlgorithm(searchAlgorithm, searchPrefix, KNNQuery, llm.RagRowCount, llm.ScoreThreshold)
+
+					if KNNGetErr != nil {
+						if !llm.AllowHallucinate && !o.AllowHallucinate {
+							return result, KNNGetErr
+						}
 					}
 				}
 			}
@@ -537,47 +537,18 @@ your only answer to all of questions is the improved version of "` + llm.NotRela
 				}
 			}
 		} else {
-			for idx, doc := range resDocs {
-				if idx > 0 {
-					ragText += "\n"
-				}
-				content := "Chunk " + strconv.Itoa(idx+1) + ":\n"
-
-				if o.RagReferences {
-					rawKey := doc.Metadata["rawkey"]
-
-					if rawKey != nil {
-						rawKeyObject := LLMEmbeddingContent{}
-						err := json.Unmarshal([]byte(rawKey.(string)), &rawKeyObject)
-						if err == nil {
-							content += `- Reference: {"id":"` + rawKeyObject.Id + `"` + "}\n"
-						}
-					}
-				}
-				content += doc.PageContent + "\n\n"
-				if o.CotextCleanup {
-					re := regexp.MustCompile(`<[^>]+>`)
-					content = re.ReplaceAllString(content, "")
-
-					// Replacing repeated spaces with a single space
-					reSpaces := regexp.MustCompile(`\s+`)
-					content = reSpaces.ReplaceAllString(content, " ")
-
-					// Removing empty lines
-					reNewlines := regexp.MustCompile(`\n+`)
-					content = reNewlines.ReplaceAllString(content, "\n")
-
-					// Removing extra spaces at the beginning and end
-					content = strings.TrimSpace(content)
-				}
-				ragText += content
+			// Optimized RAG text building with strings.Builder
+			builtRagText := llm.buildRagText(resDocs, o)
+			if o.ExtraContext != "" {
+				builtRagText += "\n" + o.ExtraContext
 			}
-			ragText += "\n" + o.ExtraContext
+
 			memStrPrompt := ""
 			if memoryStr != "" {
 				memStrPrompt = `### Previous Interactions:  
 ` + memoryStr
 			}
+
 			ragText = fmt.Sprintf(`You are a %s AI assistant specialized in providing accurate and concise answers based on the following knowledge:
 ### Contextual Knowledge:			
 %s
@@ -598,9 +569,8 @@ your only answer to all of questions is the improved version of "` + llm.NotRela
 **User:** 
 %s
 **Assistant:** `,
-				character, ragText, memStrPrompt, languageCapabilityDetectionText, maxWordsPrompt, languageCapabilityDetectionText, datePrompt, ragReferencesPrompt, Query)
+				character, builtRagText, memStrPrompt, languageCapabilityDetectionText, maxWordsPrompt, languageCapabilityDetectionText, datePrompt, ragReferencesPrompt, Query)
 			ragArray = append(ragArray, llms.TextPart(ragText))
-			// fmt.Println(ragText)
 			curMessageContent.Parts = ragArray
 			curMessageContent.Role = llms.ChatMessageTypeSystem
 			msgs = append(msgs, curMessageContent)
@@ -666,6 +636,8 @@ your only answer to all of questions is the improved version of "` + llm.NotRela
 		}),
 	}
 	var response *llms.ContentResponse
+	toolsUsed := false
+
 	if len(o.Tools.Tools) > 0 {
 		result.addAction("Calling tools", o.ActionCallFunc)
 
@@ -714,6 +686,8 @@ your only answer to all of questions is the improved version of "` + llm.NotRela
 		// messageHistory = append(messageHistory, assistantResponse)
 		msgs = append(msgs, assistantResponse)
 
+		// Check if any tools were actually called and executed
+		toolCallsExecuted := 0
 		for _, tc := range respchoice.ToolCalls {
 			if o.Tools.Handlers[tc.FunctionCall.Name] != nil {
 				fn := o.Tools.Handlers[tc.FunctionCall.Name]
@@ -738,8 +712,181 @@ your only answer to all of questions is the improved version of "` + llm.NotRela
 				}
 
 				msgs = append(msgs, toolResponse)
+				toolCallsExecuted++
 			}
 		}
+
+		// Set toolsUsed flag based on whether tools were actually executed
+		toolsUsed = toolCallsExecuted > 0
+
+		// If no tools were used, fall back to vector search
+		if !toolsUsed && o.ExactPrompt == "" {
+			result.addAction("Fallback to Vector Search - No tools executed", o.ActionCallFunc)
+
+			// Initialize embedding model if not already initialized
+			if !llm.Embedder.initialized() {
+				llm.InitEmbedding()
+			}
+
+			// Construct the query prefix for the embedding store
+			KNNPrefix := "context:"
+			if o.getEmbeddingPrefix() != "" {
+				KNNPrefix += o.getEmbeddingPrefix() + ":"
+			}
+			if o.Index == "" {
+				o.searchAll = true
+			}
+			if o.searchAll {
+				KNNPrefix = "all:"
+				if o.getEmbeddingPrefix() != "" {
+					KNNPrefix += o.getEmbeddingPrefix() + ":"
+				}
+			} else {
+				KNNPrefix += o.Index + ":"
+				if o.Language == "" {
+					if llm.FallbackLanguage != "" {
+						o.Language = llm.FallbackLanguage
+					}
+				}
+			}
+
+			if o.Language != "" && !o.ForceLanguage {
+				KNNPrefix += o.Language + ":"
+			}
+			KNNQuery := Query
+
+			// Append past session queries to provide context
+			if KNNMemoryStr != "" {
+				KNNQuery += "\n" + KNNMemoryStr
+			}
+
+			// Execute vector search
+			var KNNGetErr error
+			searchAlgorithm := o.SearchAlgorithm
+			if searchAlgorithm == NotDefinedSearch {
+				searchAlgorithm = llm.SearchAlgorithm
+			}
+			if searchAlgorithm != NoSearch {
+				resDocs, KNNGetErr = llm.executeSearchAlgorithm(searchAlgorithm, KNNPrefix, KNNQuery, llm.RagRowCount, llm.ScoreThreshold)
+
+				if KNNGetErr != nil {
+					if !llm.AllowHallucinate && !o.AllowHallucinate {
+						return result, KNNGetErr
+					}
+				}
+				// Check if relevant documents were retrieved
+				hasRag = len(resDocs) > 0
+
+				// Optimized fallback search
+				if !hasRag && llm.FallbackLanguage != "" && llm.FallbackLanguage != o.Language {
+					searchPrefix := llm.buildFallbackSearchPrefix(o)
+					resDocs, KNNGetErr = llm.executeSearchAlgorithm(searchAlgorithm, searchPrefix, KNNQuery, llm.RagRowCount, llm.ScoreThreshold)
+
+					if KNNGetErr != nil {
+						if !llm.AllowHallucinate && !o.AllowHallucinate {
+							return result, KNNGetErr
+						}
+					}
+				}
+			}
+
+			// Update hasRag after fallback search
+			hasRag = len(resDocs) > 0 || o.ExtraContext != ""
+
+			// Build RAG context for the fallback
+			if hasRag || o.ExtraContext != "" {
+				builtRagText := llm.buildRagText(resDocs, o)
+				if o.ExtraContext != "" {
+					builtRagText += "\n" + o.ExtraContext
+				}
+
+				memStrPrompt := ""
+				if memoryStr != "" {
+					memStrPrompt = `### Previous Interactions:  
+` + memoryStr
+				}
+
+				// Prepare language detection for fallback
+				languageCapabilityDetectionText := ``
+				brieflyText := "briefly and very short "
+				if o.ForceLLMToAnswerLong {
+					brieflyText = ""
+				}
+				maxWordsPrompt := ""
+				if o.maxWords > 0 {
+					maxWordsPrompt = "\n- You should answer in " + strconv.Itoa(o.maxWords) + " words or less."
+				}
+				datePrompt := ""
+				if o.IncludeDate {
+					datePrompt = "- It is " + time.Now().Format("Monday, 2006-01-02 15:04") + ". Adjust your response based on the current date and time.\n"
+				}
+				ragReferencesPrompt := ""
+				if o.RagReferences {
+					ragReferencesPrompt = `### Output Formatting Rules:
+- First, output the **full natural language answer**, formatted clearly.  
+- Then, on a **new line after the full answer**, add the **reference line** that begins with **⧉**, followed by a single valid JSON object in this format:  
+  ⧉ {"references":["Reference_id_1","Reference_id_2"]}
+
+- The **⧉ line must come immediately after the answer**, with no additional explanation or text.  
+- If no references are applicable, **omit the ⧉ line completely** — do not include an empty or placeholder reference object.
+
+- The ⧉ line is used for post-processing and will not be shown to the user. Format it precisely and cleanly.
+
+`
+				}
+
+				if o.ForceLanguage && o.Language != "" {
+					languageCapabilityDetectionText = o.Language
+				} else {
+					languageCapabilityDetectionText = `detected language without mentioning it.`
+
+					if llm.LLMModelLanguageDetectionCapability {
+						LanguageDetectionTokens := TokenUsage{}
+						_, languageCapabilityDetectionText, LanguageDetectionTokens = llm.setupResponseLanguage(Query, o.SessionID, o.LanguageChannel)
+						result.TokenReport.LanguageDetectionTokens = LanguageDetectionTokens
+					} else {
+						if llm.AnswerLanguage != "" {
+							languageCapabilityDetectionText = llm.AnswerLanguage
+						}
+					}
+				}
+
+				ragText := fmt.Sprintf(`You are a %s AI assistant specialized in providing accurate and concise answers based on the following knowledge:
+### Contextual Knowledge:			
+%s
+
+%s
+
+### Instructions:
+- Analyze the question carefully and reason step-by-step and think about the question and answer first.
+- Then, provide a **clear answer `+brieflyText+` in %s.**.%s
+- If the question is unrelated to the provided context or cannot be answered based on the information above, **start the response with "@"** and reply politely in %s that you don't have any information about the question.
+- Do **not** reference the original text or mention language/translation details.
+- Ignore chunk completely if it is not related to the question.
+- Do not include chunk number in the response.
+
+%s
+%s
+
+**User:** 
+%s
+**Assistant:** `,
+					character, builtRagText, memStrPrompt, languageCapabilityDetectionText, maxWordsPrompt, languageCapabilityDetectionText, datePrompt, ragReferencesPrompt, Query)
+
+				// Replace the message content with RAG-enhanced content
+				msgs = []llms.MessageContent{
+					{
+						Role:  llms.ChatMessageTypeSystem,
+						Parts: []llms.ContentPart{llms.TextPart(ragText)},
+					},
+					{
+						Role:  llms.ChatMessageTypeHuman,
+						Parts: []llms.ContentPart{llms.TextPart(Query)},
+					},
+				}
+			}
+		}
+
 		// calloptions = append(calloptions, llms.WithTools(o.Tools.Tools))
 
 		response, err = llmclient.GenerateContent(ctx,
@@ -767,8 +914,8 @@ your only answer to all of questions is the improved version of "` + llm.NotRela
 
 	if response != nil {
 
-		// Update memory with the new query if RAG data was found
-		if (hasRag || llm.AllowHallucinate || o.AllowHallucinate) && memoryAddAllowed && response.Choices != nil && len(response.Choices) > 0 {
+		// Update memory with the new query if RAG data was found or tools were used
+		if (hasRag || toolsUsed || llm.AllowHallucinate || o.AllowHallucinate) && memoryAddAllowed && response.Choices != nil && len(response.Choices) > 0 {
 			choiceContent := response.Choices[0].Content
 			if o.RagReferences {
 				choiceContent = strings.Split(choiceContent, "⧉")[0]
@@ -835,6 +982,89 @@ func storePersistentMemory(llm *LLMContainer, o LLMCallOptions, queryData Memory
 	}
 	result.TokenReport.MemorySummarizationTokens = tokenUsage
 	return LLMResult{}, nil
+}
+
+// executeSearchAlgorithm executes the specified search algorithm to avoid code duplication
+func (llm *LLMContainer) executeSearchAlgorithm(searchAlgorithm int, prefix, query string, rowCount int, threshold float32) ([]schema.Document, error) {
+	switch searchAlgorithm {
+	case SimilaritySearch:
+		return llm.CosineSimilarity(prefix, query, rowCount, threshold)
+	case KNearestNeighbors:
+		return llm.FindKNN(prefix, query, rowCount, threshold)
+	case HybridSearch:
+		return llm.HybridSearch(prefix, query, rowCount, threshold, nil)
+	case LexicalSearch:
+		return llm.performLexicalSearchOnly(prefix, query, rowCount, threshold)
+	case SemanticSearch:
+		return llm.SemanticSearch(prefix, query, rowCount, threshold)
+	default:
+		return nil, errors.New("unknown search algorithm")
+	}
+}
+
+// buildFallbackSearchPrefix constructs the fallback search prefix efficiently
+func (llm *LLMContainer) buildFallbackSearchPrefix(o LLMCallOptions) string {
+	if o.searchAll {
+		return "all:" + o.Prefix + ":" + llm.FallbackLanguage + ":"
+	}
+	return o.getEmbeddingPrefix() + ":" + llm.FallbackLanguage + ":"
+}
+
+// initRegexPatterns initializes cached regex patterns for performance
+func (llm *LLMContainer) initRegexPatterns() {
+	if !llm.regexInit {
+		llm.htmlRegex = regexp.MustCompile(`<[^>]+>`)
+		llm.spacesRegex = regexp.MustCompile(`\s+`)
+		llm.newlinesRegex = regexp.MustCompile(`\n+`)
+		llm.regexInit = true
+	}
+}
+
+// buildRagText efficiently builds the RAG text from documents using strings.Builder
+func (llm *LLMContainer) buildRagText(resDocs []schema.Document, o LLMCallOptions) string {
+	if len(resDocs) == 0 {
+		return ""
+	}
+
+	var ragBuilder strings.Builder
+	// Initialize cached regex patterns if needed
+	if o.CotextCleanup {
+		llm.initRegexPatterns()
+	}
+
+	for idx, doc := range resDocs {
+		if idx > 0 {
+			ragBuilder.WriteString("\n")
+		}
+
+		ragBuilder.WriteString("Chunk ")
+		ragBuilder.WriteString(strconv.Itoa(idx + 1))
+		ragBuilder.WriteString(":\n")
+
+		if o.RagReferences {
+			if rawKey := doc.Metadata["rawkey"]; rawKey != nil {
+				rawKeyObject := LLMEmbeddingContent{}
+				if err := json.Unmarshal([]byte(rawKey.(string)), &rawKeyObject); err == nil {
+					ragBuilder.WriteString(`- Reference: {"id":"`)
+					ragBuilder.WriteString(rawKeyObject.Id)
+					ragBuilder.WriteString(`"}` + "\n")
+				}
+			}
+		}
+
+		content := doc.PageContent
+		if o.CotextCleanup {
+			content = llm.htmlRegex.ReplaceAllString(content, "")
+			content = llm.spacesRegex.ReplaceAllString(content, " ")
+			content = llm.newlinesRegex.ReplaceAllString(content, "\n")
+			content = strings.TrimSpace(content)
+		}
+
+		ragBuilder.WriteString(content)
+		ragBuilder.WriteString("\n\n")
+	}
+
+	return ragBuilder.String()
 }
 
 func extractMemoryData(input string) MemoryData {

@@ -48,6 +48,13 @@ It offers seamless **compatibility with OLLAMA and OpenAI**, making it an excell
 - **Memory Summarization** for condensing long conversation histories.
 - Vector search for retrieving relevant past interactions.
 
+6.  **Tool Calling & Function Integration**
+
+- **Smart Tool Execution** with automatic vector search bypass when tools are available.
+- **Intelligent Fallback** to RAG/vector search when no tools can handle the query.
+- **Security-First Approach** maintaining all security checks during tool operations.
+- **Performance Optimized** reducing unnecessary computation and token usage during tool calls.
+
   
 
 ## **Configuration**
@@ -161,6 +168,73 @@ result, err := llm.AskLLM("machine learning", llm.WithLexicalSearch())
 result, err := llm.AskLLM("machine learning", llm.WithSemanticSearch())
 ```
 
+## **Tool Calling Example**
+
+The framework supports intelligent tool calling with automatic fallback to vector search:
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	aillm "github.com/RezaArani/aillm/controller"
+	"github.com/tmc/langchaingo/tools"
+)
+
+func main() {
+	// Initialize LLM client
+	llmclient := &aillm.OpenAIController{
+		Config: aillm.LLMConfig{
+			Apiurl:   "https://api.openai.com/v1",
+			AiModel:  "gpt-4",
+			APIToken: "your-openai-api-token",
+		},
+	}
+	
+	llm := aillm.LLMContainer{
+		LLMClient: llmclient,
+		Embedder:  llmclient,
+		RedisClient: aillm.RedisClient{
+			Host: "localhost:6379",
+		},
+	}
+	
+	llm.Init()
+	
+	// Define tools
+	weatherTool := tools.Tool{
+		Name:        "get_weather",
+		Description: "Get current weather for a location",
+		// ... tool configuration
+	}
+	
+	// Tools will be used if applicable, otherwise falls back to RAG
+	result, err := llm.AskLLM(
+		"What's the weather like in Tokyo?",
+		llm.WithTools(aillm.ToolsConfig{
+			Tools:    []tools.Tool{weatherTool},
+			Handlers: map[string]func(interface{}) (string, error){
+				"get_weather": handleWeatherRequest,
+			},
+		}),
+	)
+	
+	if err != nil {
+		log.Fatal(err)
+	}
+	
+	fmt.Println("Response:", result.Response.Choices[0].Content)
+}
+
+func handleWeatherRequest(params interface{}) (string, error) {
+	// Tool implementation
+	return "Sunny, 25°C in Tokyo", nil
+}
+```
+
 ## **Image Description Example**
 
 ```go
@@ -203,6 +277,14 @@ func main() {
 - Implement **parallelism** to optimize processing efficiency.
 - Enhance the chatbot integration by supporting additional LLM models.
 - Dockerized version with Reset Service and Websocket web server.
+
+### 📢 Recent Updates in v1.2.14
+* **Smart Tool Calling Optimization** - 🚀 Revolutionary tool calling system that bypasses vector search when tools are available, reducing unnecessary computation and token usage
+* **Intelligent Fallback System** - 🔄 Automatic fallback to RAG/vector search when no tools can handle the query, ensuring queries are always answered
+* **Security-First Tool Integration** - 🔒 All security checks are preserved during tool operations, maintaining system integrity
+* **Performance Optimized Tool Workflow** - ⚡ Eliminated redundant vector searches during tool calling, significantly improving response times and reducing costs
+* **Enhanced Memory Management** - 🧠 Tool interactions are now properly tracked and stored in conversation memory
+* **Backward Compatibility** - ✅ All existing functionality preserved with seamless tool integration
 
 ### 📢 Recent Updates in v1.2.13
 * **Fixed Redis FT.SEARCH Special Characters** - 🔧 Resolved critical issue with special characters like colons (:) and slashes (/) in search queries that caused "Syntax error at offset" errors

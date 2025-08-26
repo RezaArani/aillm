@@ -16,6 +16,7 @@ package aillm
 import (
 	"context"
 	"errors"
+	"regexp"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -237,6 +238,11 @@ type LLMContainer struct {
 	Transcriber                         Transcriber       // Responsible for processing and transcribing content
 	PersistentMemoryManager             PersistentMemory  // Advanced Memory manager controller
 	ShowWarnings                        bool              // Mute warnings
+	// Cached regex patterns for performance optimization
+	htmlRegex     *regexp.Regexp
+	spacesRegex   *regexp.Regexp
+	newlinesRegex *regexp.Regexp
+	regexInit     bool
 }
 
 // getRedisHost constructs the Redis connection URL based on the stored Redis host and password.
