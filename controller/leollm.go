@@ -113,6 +113,18 @@ type AillmTools struct {
 	Tools    []llms.Tool
 }
 
+// ToolCallStep represents a single step in the tool calling iteration
+// It can represent different event types: user prompt, LLM response, or tool execution
+type ToolCallStep struct {
+	EventType     string    `json:"event_type"`     // Type: "prompt", "llm_response", "tool_call"
+	Iteration     int       `json:"iteration"`      // Current iteration number (0-based)
+	Content       string    `json:"content"`        // Prompt text or LLM response content
+	ToolName      string    `json:"tool_name"`      // Name of the tool being called (for tool_call events)
+	ToolArguments string    `json:"tool_arguments"` // Arguments passed to the tool (JSON string, for tool_call events)
+	ToolResult    string    `json:"tool_result"`    // Result returned from the tool (for tool_call events)
+	Timestamp     time.Time `json:"timestamp"`      // When this step occurred
+}
+
 // LLMCallOption is a function that configures a LLMCallOptions.
 type LLMCallOption func(*LLMCallOptions)
 type LLMCallOptions struct {
@@ -133,6 +145,7 @@ type LLMCallOptions struct {
 	PersistentMemory         bool
 	MaxTokens                int
 	LanguageChannel          chan<- string
+	ToolCallChannel          chan<- ToolCallStep
 	ForceLanguage            bool
 	AllowHallucinate         bool
 	Tools                    AillmTools
@@ -146,6 +159,7 @@ type LLMCallOptions struct {
 	maxWords                 int
 	customModel              string
 	asyncMemorySummarization bool
+	maxToolCallIteration     int
 }
 
 // LLMClient defines an interface for creating a new LLM (Large Language Model) client instance.

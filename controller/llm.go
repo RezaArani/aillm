@@ -70,28 +70,31 @@ func (llm *LLMContainer) Init() error {
 	// Initialize the transcriber component
 
 	llm.Transcriber.init()
-	// Load Redis configuration from environment variables if not already set
 
-	if llm.RedisClient.Host == "" {
-		llm.RedisClient.Host = os.Getenv("REDIS_HOST")
-		llm.RedisClient.Password = os.Getenv("REDIS_PASSWORD")
+	if llm.SearchAlgorithm != NoSearch {
+		// Load Redis configuration from environment variables if not already set
+		if llm.RedisClient.Host == "" {
+			llm.RedisClient.Host = os.Getenv("REDIS_HOST")
+			llm.RedisClient.Password = os.Getenv("REDIS_PASSWORD")
+		}
+		// Check if Redis host is configured, return an error if missing
+
+		if llm.RedisClient.Host == "" {
+			return errors.New("missing redis host configuration")
+		}
+
+		// Establish a connection to the Redis server
+		llm.RedisClient.redisClient = redis.NewClient(&redis.Options{
+			Addr:        llm.RedisClient.Host,
+			Password:    llm.RedisClient.Password,
+			DB:          0,
+			DialTimeout: 5 * time.Second,
+		})
+
+		ctx := context.TODO()
+		// Test Redis connection
+		_, err = llm.RedisClient.redisClient.Ping(ctx).Result()
 	}
-	// Check if Redis host is configured, return an error if missing
-
-	if llm.RedisClient.Host == "" {
-		return errors.New("missing redis host configuration")
-	}
-
-	// Establish a connection to the Redis server
-	llm.RedisClient.redisClient = redis.NewClient(&redis.Options{
-		Addr:        llm.RedisClient.Host,
-		Password:    llm.RedisClient.Password,
-		DB:          0,
-		DialTimeout: 5 * time.Second,
-	})
-	ctx := context.TODO()
-	// Test Redis connection
-	_, err = llm.RedisClient.redisClient.Ping(ctx).Result()
 	if err != nil {
 		return fmt.Errorf("unable to connect to redis host. \n%v", err)
 	}
@@ -232,6 +235,16 @@ func (llm *LLMContainer) sendLanguageToChannel(languageChannel chan<- string, la
 		}
 	}()
 	languageChannel <- language
+}
+
+// sendToolCallStepToChannel safely sends tool call step info to channel with panic recovery
+func (llm *LLMContainer) sendToolCallStepToChannel(toolCallChannel chan<- ToolCallStep, step ToolCallStep) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("sending tool call step to closed channel, panic recovered: %v\n", r)
+		}
+	}()
+	toolCallChannel <- step
 }
 
 // AskLLM processes a user query and retrieves an AI-generated response using Retrieval-Augmented Generation (RAG).
@@ -672,52 +685,114 @@ your only answer to all of questions is the improved version of "` + llm.NotRela
 			callParams = append(callParams, llms.WithModel(o.customModel))
 		}
 
-		resp, err := llmclient.GenerateContent(ctx, messageHistory, callParams...)
-		if err != nil {
-			return result, err
-
+		// Set max iteration limit
+		maxIterations := o.maxToolCallIteration
+		if maxIterations == 0 {
+			maxIterations = 10 // Default to 10 iterations
 		}
-		respchoice := resp.Choices[0]
 
-		assistantResponse := llms.TextParts(llms.ChatMessageTypeAI, respchoice.Content)
-		for _, tc := range respchoice.ToolCalls {
-			assistantResponse.Parts = append(assistantResponse.Parts, tc)
-		}
-		// messageHistory = append(messageHistory, assistantResponse)
-		msgs = append(msgs, assistantResponse)
-
-		// Check if any tools were actually called and executed
-		toolCallsExecuted := 0
-		for _, tc := range respchoice.ToolCalls {
-			if o.Tools.Handlers[tc.FunctionCall.Name] != nil {
-				fn := o.Tools.Handlers[tc.FunctionCall.Name]
-				var params interface{}
-				if err := json.Unmarshal([]byte(tc.FunctionCall.Arguments), &params); err != nil {
-					log.Fatal(err)
-				}
-				fnresult, handlererr := fn(params)
-				if handlererr != nil {
-					return result, handlererr
-				}
-				toolResponse := llms.MessageContent{
-					Role: llms.ChatMessageTypeTool,
-
-					Parts: []llms.ContentPart{
-						llms.ToolCallResponse{
-							ToolCallID: tc.ID,
-							Name:       tc.FunctionCall.Name,
-							Content:    fnresult,
-						},
-					},
-				}
-
-				msgs = append(msgs, toolResponse)
-				toolCallsExecuted++
+		// Send initial prompt to channel if configured
+		if o.ToolCallChannel != nil {
+			promptStep := ToolCallStep{
+				EventType: "prompt",
+				Iteration: 0,
+				Content:   Query,
+				Timestamp: time.Now(),
 			}
+			go llm.sendToolCallStepToChannel(o.ToolCallChannel, promptStep)
+		}
+
+		// Tool calling iteration loop
+		var resp *llms.ContentResponse
+		toolsUsedAtLeastOnce := false
+		for iteration := 0; iteration < maxIterations; iteration++ {
+			resp, err = llmclient.GenerateContent(ctx, messageHistory, callParams...)
+			if err != nil {
+				return result, err
+			}
+
+			respchoice := resp.Choices[0]
+
+			// Send LLM response to channel if configured
+			if o.ToolCallChannel != nil {
+				llmResponseStep := ToolCallStep{
+					EventType: "llm_response",
+					Iteration: iteration,
+					Content:   respchoice.Content,
+					Timestamp: time.Now(),
+				}
+				go llm.sendToolCallStepToChannel(o.ToolCallChannel, llmResponseStep)
+			}
+
+			// Check if there are any tool calls in the response
+			if len(respchoice.ToolCalls) == 0 {
+				// No tool calls, this is the final response
+				break
+			}
+
+			// Add assistant response with tool calls to message history
+			assistantResponse := llms.TextParts(llms.ChatMessageTypeAI, respchoice.Content)
+			for _, tc := range respchoice.ToolCalls {
+				assistantResponse.Parts = append(assistantResponse.Parts, tc)
+			}
+			messageHistory = append(messageHistory, assistantResponse)
+
+			// Execute tool calls and add responses to message history
+			toolCallsExecuted := 0
+			for _, tc := range respchoice.ToolCalls {
+				if o.Tools.Handlers[tc.FunctionCall.Name] != nil {
+					fn := o.Tools.Handlers[tc.FunctionCall.Name]
+					var params interface{}
+					if err := json.Unmarshal([]byte(tc.FunctionCall.Arguments), &params); err != nil {
+						log.Fatal(err)
+					}
+					fnresult, handlererr := fn(params)
+					if handlererr != nil {
+						return result, handlererr
+					}
+					toolResponse := llms.MessageContent{
+						Role: llms.ChatMessageTypeTool,
+
+						Parts: []llms.ContentPart{
+							llms.ToolCallResponse{
+								ToolCallID: tc.ID,
+								Name:       tc.FunctionCall.Name,
+								Content:    fnresult,
+							},
+						},
+					}
+
+					messageHistory = append(messageHistory, toolResponse)
+					toolCallsExecuted++
+
+					// Send tool call step to channel if configured
+					if o.ToolCallChannel != nil {
+						toolStep := ToolCallStep{
+							EventType:     "tool_call",
+							Iteration:     iteration,
+							ToolName:      tc.FunctionCall.Name,
+							ToolArguments: tc.FunctionCall.Arguments,
+							ToolResult:    fnresult,
+							Timestamp:     time.Now(),
+						}
+						go llm.sendToolCallStepToChannel(o.ToolCallChannel, toolStep)
+					}
+				}
+			}
+
+			// Update the flag if any tools were executed
+			if toolCallsExecuted > 0 {
+				toolsUsedAtLeastOnce = true
+			}
+
+			// Continue loop to call LLM again with tool results
 		}
 
 		// Set toolsUsed flag based on whether tools were actually executed
-		toolsUsed = toolCallsExecuted > 0
+		toolsUsed = toolsUsedAtLeastOnce
+
+		// Copy the final message history to msgs for later use
+		msgs = append(msgs, messageHistory...)
 
 		// If no tools were used, fall back to vector search
 		if !toolsUsed && o.ExactPrompt == "" {
@@ -889,13 +964,8 @@ your only answer to all of questions is the improved version of "` + llm.NotRela
 
 		// calloptions = append(calloptions, llms.WithTools(o.Tools.Tools))
 
-		response, err = llmclient.GenerateContent(ctx,
-			msgs,
-			calloptions...,
-		)
-		if err != nil {
-			return result, err
-		}
+		// Set the response from the tool iteration loop
+		response = resp
 
 	} else {
 		result.addAction("Sending Request to LLM", o.ActionCallFunc)

@@ -219,6 +219,19 @@ func (llm *LLMContainer) WithLanguageChannel(userChannel chan string) LLMCallOpt
 	}
 }
 
+// WithToolCallChannel sends each tool calling step to a channel for external monitoring
+//
+// Parameters:
+//   - toolCallChannel: AILLM will send tool call information to this channel during iteration.
+//
+// Returns:
+//   - LLMCallOption: An option that sets the tool call channel.
+func (llm *LLMContainer) WithToolCallChannel(toolCallChannel chan ToolCallStep) LLMCallOption {
+	return func(o *LLMCallOptions) {
+		o.ToolCallChannel = toolCallChannel
+	}
+}
+
 // WithForcedLanguage Forces ExactPrompt output language
 //
 // Parameters:
@@ -309,6 +322,12 @@ func (llm *LLMContainer) WithRagReferences(RagReferences bool) LLMCallOption {
 func (llm *LLMContainer) WithTools(tools AillmTools) LLMCallOption {
 	return func(o *LLMCallOptions) {
 		o.Tools = tools
+	}
+}
+
+func (llm *LLMContainer) WithMaxToolCallIteration(maxToolCallIteration int) LLMCallOption {
+	return func(o *LLMCallOptions) {
+		o.maxToolCallIteration = maxToolCallIteration
 	}
 }
 
