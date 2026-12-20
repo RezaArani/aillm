@@ -14,6 +14,10 @@
 package aillm
 
 import (
+	"fmt"
+	"strings"
+	"sync"
+
 	"github.com/tmc/langchaingo/embeddings"
 	"github.com/tmc/langchaingo/llms"
 	"github.com/tmc/langchaingo/llms/openai"
@@ -30,6 +34,7 @@ import (
 type OpenAIController struct {
 	Config        LLMConfig
 	LLMController *openai.LLM
+	mu            sync.Mutex
 }
 
 // openaiClientOptions builds the OpenAI client options from LLMConfig.
@@ -38,9 +43,11 @@ type OpenAIController struct {
 func openaiClientOptions(cfg LLMConfig) []openai.Option {
 	opts := []openai.Option{
 		openai.WithToken(cfg.APIToken),
-		openai.WithBaseURL(cfg.Apiurl),
 		openai.WithModel(cfg.AiModel),
 		openai.WithEmbeddingModel(cfg.AiModel),
+	}
+	if strings.TrimSpace(cfg.Apiurl) != "" {
+		opts = append(opts, openai.WithBaseURL(cfg.Apiurl))
 	}
 	if cfg.EmbeddingDimension > 0 {
 		opts = append(opts, openai.WithEmbeddingDimensions(cfg.EmbeddingDimension))
@@ -57,6 +64,8 @@ func openaiClientOptions(cfg LLMConfig) []openai.Option {
 //   - embeddings.Embedder: The initialized embedding model instance.
 //   - error: An error if the initialization fails.
 func (oc *OpenAIController) NewEmbedder() (embeddings.Embedder, error) {
+	oc.mu.Lock()
+	defer oc.mu.Unlock()
 	return embeddings.NewEmbedder(oc.LLMController)
 }
 
@@ -70,6 +79,11 @@ func (oc *OpenAIController) NewEmbedder() (embeddings.Embedder, error) {
 //   - llms.Model: The initialized LLM model instance.
 //   - error: An error if the initialization fails.
 func (oc *OpenAIController) NewLLMClient() (llms.Model, error) {
+	if oc.Config.EmbeddingDimension < 0 {
+		return nil, fmt.Errorf("invalid embedding dimension %d: must be zero or positive", oc.Config.EmbeddingDimension)
+	}
+	oc.mu.Lock()
+	defer oc.mu.Unlock()
 	var err error
 	oc.LLMController, err = openai.New(openaiClientOptions(oc.Config)...)
 	return oc.LLMController, err
@@ -83,6 +97,8 @@ func (oc *OpenAIController) NewLLMClient() (llms.Model, error) {
 // Returns:
 //   - bool: True if the LLMController is initialized, otherwise false.
 func (oc *OpenAIController) initialized() bool {
+	oc.mu.Lock()
+	defer oc.mu.Unlock()
 	return oc.LLMController != nil
 }
 

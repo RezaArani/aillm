@@ -21,8 +21,6 @@ import (
 	"strings"
 
 	"github.com/tmc/langchaingo/embeddings"
-	"github.com/tmc/langchaingo/llms/ollama"
-	"github.com/tmc/langchaingo/llms/openai"
 	"github.com/tmc/langchaingo/schema"
 	"github.com/tmc/langchaingo/vectorstores/redisvector"
 )
@@ -66,31 +64,16 @@ type EmbeddingClient interface {
 //   - error: Returns an error if initialization fails or if the provider is unsupported.
 func (llm *LLMContainer) InitEmbedding() error {
 	// Check the type of embedding provider and initialize accordingly
-	switch llm.Embedder.(type) {
-	// Initialize embedding for Ollama provider
+	switch embedder := llm.Embedder.(type) {
 	case *OllamaController:
-
-		ollamaLLM, err := ollama.New(
-			ollama.WithServerURL(llm.Embedder.(*OllamaController).Config.Apiurl),
-			ollama.WithModel(llm.Embedder.(*OllamaController).Config.AiModel),
-		)
-		if err != nil {
-			return err
+		if _, err := embedder.NewLLMClient(); err != nil {
+			return wrapInitEmbeddingError(err)
 		}
-		// Assign the initialized Ollama instance to the controller
-		llm.Embedder.(*OllamaController).LLMController = ollamaLLM
-		// Initialize embedding for OpenAI provider
-
 	case *OpenAIController:
-		openaiLLM, err := openai.New(openaiClientOptions(llm.Embedder.(*OpenAIController).Config)...)
-		if err != nil {
-			return err
+		if _, err := embedder.NewLLMClient(); err != nil {
+			return wrapInitEmbeddingError(err)
 		}
-		// Assign the initialized OpenAI instance to the controller
-		llm.Embedder.(*OpenAIController).LLMController = openaiLLM
-
 	default:
-		// Handle unsupported embedding providers
 		return errors.New("unsupported provider")
 	}
 	return nil
@@ -115,6 +98,14 @@ func (llm *LLMContainer) InitEmbedding() error {
 //   - int: The number of chunks the text was split into.
 //   - error: An error if the embedding process fails.
 func (llm *LLMContainer) embedText(prefix, language, index, title, contents string, sources string, metaData LLMEmbeddingContent, GeneralEmbeddingDenied, rawKey, useLLM bool) (docList []string, generalDocList []string, docLen int, inconsistentChunks map[int]string, err error) {
+	return llm.embedTextWithContext(context.Background(), prefix, language, index, title, contents, sources, metaData, GeneralEmbeddingDenied, rawKey, useLLM)
+}
+
+func (llm *LLMContainer) embedTextWithContext(ctx context.Context, prefix, language, index, title, contents string, sources string, metaData LLMEmbeddingContent, GeneralEmbeddingDenied, rawKey, useLLM bool) (docList []string, generalDocList []string, docLen int, inconsistentChunks map[int]string, err error) {
+	ctx = ensureContext(ctx)
+	if err := llm.ensureOpen(); err != nil {
+		return nil, nil, docLen, inconsistentChunks, err
+	}
 	// Check if the embedding model is available
 	if llm.Embedder == nil {
 		return nil, nil, docLen, inconsistentChunks, errors.New("missing embedding model")
@@ -122,7 +113,9 @@ func (llm *LLMContainer) embedText(prefix, language, index, title, contents stri
 		// Initialize embedding model if it hasn't been initialized yet
 
 		if !llm.Embedder.initialized() {
-			llm.InitEmbedding()
+			if initErr := llm.InitEmbedding(); initErr != nil {
+				return nil, nil, docLen, inconsistentChunks, initErr
+			}
 		}
 	}
 	// Prepare the document text embedding configuration
@@ -152,7 +145,10 @@ func (llm *LLMContainer) embedText(prefix, language, index, title, contents stri
 		// doc.PageContent = "source: " + source + "\n" + doc.PageContent
 		doc.Metadata = make(map[string]any)
 		metaData.Text = ""
-		jsonMeta, _ := json.Marshal(metaData)
+		jsonMeta, marshalErr := json.Marshal(metaData)
+		if marshalErr != nil {
+			return docList, generalDocList, docLen, inconsistentChunks, marshalErr
+		}
 		doc.Metadata["rawkey"] = string(jsonMeta)
 		doc.Metadata["sources"] = sources
 		if title != "" {
@@ -167,7 +163,11 @@ func (llm *LLMContainer) embedText(prefix, language, index, title, contents stri
 	// Get the embedding model from the initialized client
 	embedder, err := llm.Embedder.NewEmbedder()
 	if err != nil {
-		return docList, generalDocList, docLen, inconsistentChunks, splitErr
+		return docList, generalDocList, docLen, inconsistentChunks, err
+	}
+	embeddingDim, dimErr := llm.currentEmbeddingDimension(ctx, embedder)
+	if dimErr != nil {
+		return docList, generalDocList, docLen, inconsistentChunks, dimErr
 	}
 
 	// Setup Redis vector store with index name and embedding model
@@ -187,28 +187,37 @@ func (llm *LLMContainer) embedText(prefix, language, index, title, contents stri
 		}
 		keyName += ":aillm_vector_idx"
 	}
+	if dimCheckErr := llm.ensureIndexDimension(ctx, keyName, embeddingDim); dimCheckErr != nil {
+		return docList, generalDocList, docLen, inconsistentChunks, dimCheckErr
+	}
 	redisVector := redisvector.WithIndexName(keyName, true)
 	embedderVector := redisvector.WithEmbedder(embedder)
 
 	// Retrieve Redis host URL for connection
 	redisHostURL, redisConnectionErr := llm.getRedisHost()
 	if redisConnectionErr != nil {
-		return docList, generalDocList, docLen, inconsistentChunks, splitErr
+		return docList, generalDocList, docLen, inconsistentChunks, redisConnectionErr
 	}
 
 	// Create a new vector store using Redis and embedding model
 
-	store, err := redisvector.New(context.TODO(), redisvector.WithConnectionURL(redisHostURL), redisVector, embedderVector)
+	store, err := redisvector.New(ctx, redisvector.WithConnectionURL(redisHostURL), redisVector, embedderVector)
+	if err != nil && isIndexAlreadyExists(err) {
+		store, err = redisvector.New(ctx, redisvector.WithConnectionURL(redisHostURL), redisVector, embedderVector)
+	}
 	if err != nil {
-		return docList, generalDocList, docLen, inconsistentChunks, splitErr
+		return docList, generalDocList, docLen, inconsistentChunks, err
 	}
 
 	// Store the document chunks into the Redis vector store
 	docLen = len(docs)
 	if docLen > 0 {
-		docList, err = store.AddDocuments(context.Background(), docs)
+		docList, err = store.AddDocuments(ctx, docs)
+		if err != nil && isIndexAlreadyExists(err) {
+			docList, err = store.AddDocuments(ctx, docs)
+		}
 		if err != nil {
-			return docList, generalDocList, docLen, inconsistentChunks, splitErr
+			return docList, generalDocList, docLen, inconsistentChunks, err
 		}
 		if !GeneralEmbeddingDenied && !rawKey {
 			allKey := "all:"
@@ -220,15 +229,24 @@ func (llm *LLMContainer) embedText(prefix, language, index, title, contents stri
 				allKey += language + ":"
 			}
 			allKey += "aillm_vector_idx"
+			if dimCheckErr := llm.ensureIndexDimension(ctx, allKey, embeddingDim); dimCheckErr != nil {
+				return docList, generalDocList, 0, inconsistentChunks, dimCheckErr
+			}
 			generalRedisVector := redisvector.WithIndexName(allKey, true)
-			generalStore, err := redisvector.New(context.TODO(), redisvector.WithConnectionURL(redisHostURL), generalRedisVector, embedderVector)
+			generalStore, err := redisvector.New(ctx, redisvector.WithConnectionURL(redisHostURL), generalRedisVector, embedderVector)
+			if err != nil && isIndexAlreadyExists(err) {
+				generalStore, err = redisvector.New(ctx, redisvector.WithConnectionURL(redisHostURL), generalRedisVector, embedderVector)
+			}
 			if err != nil {
-				return docList, generalDocList, 0, inconsistentChunks, splitErr
+				return docList, generalDocList, 0, inconsistentChunks, err
 			}
 
-			generalDocList, err = generalStore.AddDocuments(context.Background(), docs)
+			generalDocList, err = generalStore.AddDocuments(ctx, docs)
+			if err != nil && isIndexAlreadyExists(err) {
+				generalDocList, err = generalStore.AddDocuments(ctx, docs)
+			}
 			if err != nil {
-				return docList, generalDocList, 0, inconsistentChunks, splitErr
+				return docList, generalDocList, 0, inconsistentChunks, err
 			}
 		}
 
@@ -261,7 +279,7 @@ func (llm *LLMContainer) CleanEmbeddings(Confirm, prefix string) error {
 			return err
 		}
 
-		res, err := llm.RedisClient.redisClient.Do(context.TODO(), "FT._LIST").Result()
+		res, err := llm.RedisClient.redisClient.Do(context.Background(), "FT._LIST").Result()
 		if err != nil {
 			return err
 		}
@@ -297,7 +315,7 @@ func (llm *LLMContainer) deleteIndexes(indexes []interface{}, prefix string) err
 	for _, idx := range indexes {
 		indexName := fmt.Sprintf("%v", idx)
 		if strings.HasPrefix(indexName, prefix) {
-			_, err := llm.RedisClient.redisClient.Do(context.TODO(), "FT.DROPINDEX", indexName, "DD").Result()
+			_, err := llm.RedisClient.redisClient.Do(context.Background(), "FT.DROPINDEX", indexName, "DD").Result()
 			if err != nil {
 				return err
 			}

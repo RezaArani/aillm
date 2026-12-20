@@ -35,11 +35,15 @@ import (
 //   - AiModel: The specific AI model to be used for embedding or inference operations.
 //   - APIToken: Authentication token required to access the API (e.g., for OpenAI services).
 //   - EmbeddingDimension: Optional OpenAI-compatible embedding vector size. Zero means use the provider default.
+//   - MaxTokensField: Optional override for WithMaxTokens. Empty keeps the default:
+//     official OpenAI hosts use max_completion_tokens; other hosts use max_tokens.
+//     Set "max_tokens" or "max_completion_tokens" when a provider needs an explicit field.
 type LLMConfig struct {
 	Apiurl             string // API endpoint for the LLM service
 	AiModel            string // Name of the AI model to be used
 	APIToken           string // API key required for authorization (e.g., for OpenAI or OVHCloud)
 	EmbeddingDimension int    // Optional embedding vector size; 0 uses the provider default
+	MaxTokensField     string // Optional WithMaxTokens field override: "", "max_tokens", or "max_completion_tokens"
 }
 
 // LLMResult represents the result of an LLM query, including the generated response, retrieved documents, and logged actions.
@@ -132,8 +136,9 @@ type LLMCallOption func(*LLMCallOptions)
 type LLMCallOptions struct {
 	// StreamingFunc is a function to be called for each chunk of a streaming response.
 	// Return an error to stop streaming early.
-	StreamingFunc            func(ctx context.Context, chunk []byte) error `json:"-"`
-	ActionCallFunc           func(action LLMAction)                        `json:"-"`
+	StreamingFunc            func(ctx context.Context, chunk []byte) error                 `json:"-"`
+	StreamingReasoningFunc   func(ctx context.Context, reasoningChunk, chunk []byte) error `json:"-"`
+	ActionCallFunc           func(action LLMAction)                                        `json:"-"`
 	Prefix                   string
 	Index                    string
 	Language                 string
@@ -239,8 +244,8 @@ type LLMContainer struct {
 	LLMClient                           LLMClient         // AI model client for generating responses
 	VisionClient                        LLMClient         // AI model client for image vision responses
 	MemoryManager                       *MemoryManager    // Session-based memory management
-	LLMModelLanguageDetectionCapability bool              // Language detection capability flag
-	userLanguage                        map[string]string // User session language
+	LLMModelLanguageDetectionCapability bool                 // Language detection capability flag
+	userLanguage                        *sessionLanguageStore // User session language
 	AnswerLanguage                      string            // Default answer language - will be ignored if  LLMModelLanguageDetectionCapability = true
 	RedisClient                         RedisClient       // Redis client for caching and retrieval
 	SearchAlgorithm                     int               // Semantic search algorithm Cosine Similarity or The k-nearest neighbors
@@ -261,6 +266,8 @@ type LLMContainer struct {
 	spacesRegex   *regexp.Regexp
 	newlinesRegex *regexp.Regexp
 	regexInit     bool
+
+	closed bool
 }
 
 // getRedisHost constructs the Redis connection URL based on the stored Redis host, optional username, and password.
@@ -282,15 +289,7 @@ func (llm *LLMContainer) getRedisHost() (string, error) {
 	} else {
 		// Construct Redis connection string without authentication
 
-		host = "redis://" + llm.RedisClient.Host
-
-		// If password is provided, include it in the connection string
-
-		if llm.RedisClient.Username != "" && llm.RedisClient.Password != "" {
-			host = "redis://" + llm.RedisClient.Username + ":" + llm.RedisClient.Password + "@" + llm.RedisClient.Host
-		} else if llm.RedisClient.Password != "" {
-			host = "redis://:" + llm.RedisClient.Password + "@" + llm.RedisClient.Host
-		}
+		host = redisURLWithAuth(llm.RedisClient.Host, llm.RedisClient.Username, llm.RedisClient.Password)
 	}
 
 	return host, err

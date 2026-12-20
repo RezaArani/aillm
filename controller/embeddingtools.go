@@ -124,7 +124,11 @@ func (emb *LLMTextEmbedding) SplitTextWithLLM() (docs []schema.Document, keyword
 			return nil, keywords, inconsistentChunks, err
 		}
 
-		chunksArray := strings.Split(resp.Response.Choices[0].Content, "----CHUNK----")
+		choice, choiceErr := firstChoice(resp.Response)
+		if choiceErr != nil {
+			return nil, keywords, inconsistentChunks, choiceErr
+		}
+		chunksArray := strings.Split(choice.Content, "----CHUNK----")
 
 		for idx, chunkItem := range chunksArray {
 			chunkItem = strings.TrimSpace(chunkItem)

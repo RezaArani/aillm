@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/tmc/langchaingo/embeddings"
 	"github.com/tmc/langchaingo/schema"
 	"github.com/tmc/langchaingo/vectorstores"
 	"github.com/tmc/langchaingo/vectorstores/redisvector"
@@ -75,18 +76,31 @@ func DefaultHybridSearchConfig() HybridSearchConfig {
 //   - interface{}: The search results containing the most similar documents.
 //   - error: An error if the search fails or the embedding model is missing.
 func (llm *LLMContainer) CosineSimilarity(prefix, Query string, rowCount int, ScoreThreshold float32) ([]schema.Document, error) {
+	return llm.cosineSimilarity(context.Background(), prefix, Query, rowCount, ScoreThreshold)
+}
+
+func (llm *LLMContainer) cosineSimilarity(ctx context.Context, prefix, Query string, rowCount int, ScoreThreshold float32) ([]schema.Document, error) {
 	var result []schema.Document
+	ctx = ensureContext(ctx)
+	if err := llm.ensureOpen(); err != nil {
+		return nil, err
+	}
 	if llm.Embedder == nil {
 		return nil, errors.New("missing embedding model")
 	} else {
 		if !llm.Embedder.initialized() {
-			llm.InitEmbedding()
+			if initErr := llm.InitEmbedding(); initErr != nil {
+				return nil, initErr
+			}
 		}
 	}
 
 	// Get the embedder from the client
 	embedder, err := llm.Embedder.NewEmbedder()
 	if err != nil {
+		return result, err
+	}
+	if err := llm.validateSearchDimension(ctx, prefix+"aillm_vector_idx", embedder); err != nil {
 		return result, err
 	}
 
@@ -98,11 +112,10 @@ func (llm *LLMContainer) CosineSimilarity(prefix, Query string, rowCount int, Sc
 	if redisConnectionErr != nil {
 		return result, redisConnectionErr
 	}
-	store, err := redisvector.New(context.TODO(), redisvector.WithConnectionURL(redisHostURL), redisVector, embedderVector)
+	store, err := redisvector.New(ctx, redisvector.WithConnectionURL(redisHostURL), redisVector, embedderVector)
 	if err != nil {
 		return result, err
 	}
-	ctx := context.Background()
 	optionsVector := []vectorstores.Option{
 		vectorstores.WithScoreThreshold(ScoreThreshold),
 		vectorstores.WithEmbedder(embedder),
@@ -112,6 +125,17 @@ func (llm *LLMContainer) CosineSimilarity(prefix, Query string, rowCount int, Sc
 		return result, fmt.Errorf("search error: %v", err)
 	}
 	return results, nil
+}
+
+func (llm *LLMContainer) validateSearchDimension(ctx context.Context, indexName string, embedder embeddings.Embedder) error {
+	if llm.RedisClient.redisClient == nil {
+		return nil
+	}
+	embeddingDim, err := llm.currentEmbeddingDimension(ctx, embedder)
+	if err != nil {
+		return err
+	}
+	return llm.ensureIndexDimension(ctx, indexName, embeddingDim)
 }
 
 // FindKNN performs a K-Nearest Neighbors (KNN) search on the stored vector embeddings.
@@ -129,11 +153,30 @@ func (llm *LLMContainer) CosineSimilarity(prefix, Query string, rowCount int, Sc
 //   - []schema.Document: The retrieved relevant documents.
 //   - error: An error if the search fails or the embedding model is missing.
 func (llm *LLMContainer) FindKNN(prefix, searchQuery string, rowCount int, ScoreThreshold float32) ([]schema.Document, error) {
-	var result []schema.Document
+	return llm.findKNN(context.Background(), prefix, searchQuery, rowCount, ScoreThreshold)
+}
 
-	// llm.CosineSimilarity(prefix, searchQuery,rowCount,ScoreThreshold)
+func (llm *LLMContainer) findKNN(ctx context.Context, prefix, searchQuery string, rowCount int, ScoreThreshold float32) ([]schema.Document, error) {
+	var result []schema.Document
+	ctx = ensureContext(ctx)
+	if err := llm.ensureOpen(); err != nil {
+		return nil, err
+	}
+
+	if llm.Embedder == nil {
+		return nil, errors.New("missing embedding model")
+	}
+	if !llm.Embedder.initialized() {
+		if initErr := llm.InitEmbedding(); initErr != nil {
+			return nil, initErr
+		}
+	}
+
 	embedder, err := llm.Embedder.NewEmbedder()
 	if err != nil {
+		return result, err
+	}
+	if err := llm.validateSearchDimension(ctx, prefix+"aillm_vector_idx", embedder); err != nil {
 		return result, err
 	}
 
@@ -144,7 +187,7 @@ func (llm *LLMContainer) FindKNN(prefix, searchQuery string, rowCount int, Score
 		return result, redisConnectionErr
 	}
 
-	store, err := redisvector.New(context.TODO(), redisvector.WithConnectionURL(redisHostURL), redisVector, embedderVector)
+	store, err := redisvector.New(ctx, redisvector.WithConnectionURL(redisHostURL), redisVector, embedderVector)
 	if err != nil {
 		return result, err
 	}
@@ -156,7 +199,7 @@ func (llm *LLMContainer) FindKNN(prefix, searchQuery string, rowCount int, Score
 
 	retriever := vectorstores.ToRetriever(store, rowCount, optionsVector...)
 
-	resDocs, err := retriever.GetRelevantDocuments(context.Background(), searchQuery)
+	resDocs, err := retriever.GetRelevantDocuments(ctx, searchQuery)
 	if err != nil {
 		return result, err
 	}
@@ -180,6 +223,11 @@ func (llm *LLMContainer) FindKNN(prefix, searchQuery string, rowCount int, Score
 //   - []schema.Document: The retrieved relevant documents with hybrid scores.
 //   - error: An error if the search fails or required components are missing.
 func (llm *LLMContainer) HybridSearch(prefix, searchQuery string, rowCount int, ScoreThreshold float32, config *HybridSearchConfig) ([]schema.Document, error) {
+	return llm.hybridSearch(context.Background(), prefix, searchQuery, rowCount, ScoreThreshold, config)
+}
+
+func (llm *LLMContainer) hybridSearch(ctx context.Context, prefix, searchQuery string, rowCount int, ScoreThreshold float32, config *HybridSearchConfig) ([]schema.Document, error) {
+	ctx = ensureContext(ctx)
 	if config == nil {
 		defaultConfig := DefaultHybridSearchConfig()
 		config = &defaultConfig
@@ -200,13 +248,13 @@ func (llm *LLMContainer) HybridSearch(prefix, searchQuery string, rowCount int, 
 	}
 
 	// Perform vector similarity search
-	vectorResults, err := llm.performVectorSearch(prefix, searchQuery, config.MaxResults, config.MinVectorScore)
+	vectorResults, err := llm.performVectorSearch(ctx, prefix, searchQuery, config.MaxResults, config.MinVectorScore)
 	if err != nil {
 		return nil, fmt.Errorf("vector search failed: %v", err)
 	}
 
 	// Perform lexical search
-	lexicalResults, err := llm.performLexicalSearch(prefix, searchQuery, config.MaxResults, config.MinLexicalScore)
+	lexicalResults, err := llm.performLexicalSearch(ctx, prefix, searchQuery, config.MaxResults, config.MinLexicalScore)
 	if err != nil {
 		return nil, fmt.Errorf("lexical search failed: %v", err)
 	}
@@ -244,18 +292,24 @@ func (llm *LLMContainer) HybridSearch(prefix, searchQuery string, rowCount int, 
 }
 
 // performVectorSearch executes vector similarity search
-func (llm *LLMContainer) performVectorSearch(prefix, searchQuery string, maxResults int, minScore float32) ([]HybridSearchResult, error) {
+func (llm *LLMContainer) performVectorSearch(ctx context.Context, prefix, searchQuery string, maxResults int, minScore float32) ([]HybridSearchResult, error) {
+	ctx = ensureContext(ctx)
 	if llm.Embedder == nil {
 		return nil, errors.New("missing embedding model")
 	}
 
 	if !llm.Embedder.initialized() {
-		llm.InitEmbedding()
+		if initErr := llm.InitEmbedding(); initErr != nil {
+			return nil, initErr
+		}
 	}
 
 	// Get the embedder from the client
 	embedder, err := llm.Embedder.NewEmbedder()
 	if err != nil {
+		return nil, err
+	}
+	if err := llm.validateSearchDimension(ctx, prefix+"aillm_vector_idx", embedder); err != nil {
 		return nil, err
 	}
 
@@ -268,12 +322,11 @@ func (llm *LLMContainer) performVectorSearch(prefix, searchQuery string, maxResu
 		return nil, redisConnectionErr
 	}
 
-	store, err := redisvector.New(context.TODO(), redisvector.WithConnectionURL(redisHostURL), redisVector, embedderVector)
+	store, err := redisvector.New(ctx, redisvector.WithConnectionURL(redisHostURL), redisVector, embedderVector)
 	if err != nil {
 		return nil, err
 	}
 
-	ctx := context.Background()
 	optionsVector := []vectorstores.Option{
 		vectorstores.WithScoreThreshold(minScore),
 		vectorstores.WithEmbedder(embedder),
@@ -299,15 +352,18 @@ func (llm *LLMContainer) performVectorSearch(prefix, searchQuery string, maxResu
 }
 
 // performLexicalSearch executes lexical/keyword search using Redis FT.SEARCH
-func (llm *LLMContainer) performLexicalSearch(prefix, searchQuery string, maxResults int, minScore float32) ([]HybridSearchResult, error) {
+func (llm *LLMContainer) performLexicalSearch(ctx context.Context, prefix, searchQuery string, maxResults int, minScore float32) ([]HybridSearchResult, error) {
+	ctx = ensureContext(ctx)
 	rdb := llm.RedisClient.redisClient
-	ctx := context.Background()
+	if rdb == nil {
+		return nil, errors.New("redis client is not initialized")
+	}
 
 	// Create a text index name for lexical search
 	textIndexName := prefix + "aillm_text_idx"
 
 	// Ensure text index exists
-	err := llm.createTextIndex(textIndexName, prefix)
+	err := llm.createTextIndex(ctx, textIndexName, prefix)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create text index: %v", err)
 	}
@@ -372,9 +428,12 @@ func (llm *LLMContainer) performLexicalSearch(prefix, searchQuery string, maxRes
 }
 
 // createTextIndex creates a text index for lexical search if it doesn't exist
-func (llm *LLMContainer) createTextIndex(indexName, prefix string) error {
+func (llm *LLMContainer) createTextIndex(ctx context.Context, indexName, prefix string) error {
+	ctx = ensureContext(ctx)
 	rdb := llm.RedisClient.redisClient
-	ctx := context.Background()
+	if rdb == nil {
+		return errors.New("redis client is not initialized")
+	}
 
 	// Check if index exists
 	_, err := rdb.Do(ctx, "FT.INFO", indexName).Result()
@@ -389,6 +448,9 @@ func (llm *LLMContainer) createTextIndex(indexName, prefix string) error {
 		"PREFIX", "1", "doc:"+prefix,
 		"SCHEMA",
 		"content", "TEXT").Result()
+	if isIndexAlreadyExists(err) {
+		return nil
+	}
 
 	return err
 }
@@ -654,9 +716,9 @@ func hash(s string) uint32 {
 // Returns:
 //   - []schema.Document: The retrieved relevant documents.
 //   - error: An error if the search fails.
-func (llm *LLMContainer) performLexicalSearchOnly(prefix, searchQuery string, rowCount int, ScoreThreshold float32) ([]schema.Document, error) {
+func (llm *LLMContainer) performLexicalSearchOnly(ctx context.Context, prefix, searchQuery string, rowCount int, ScoreThreshold float32) ([]schema.Document, error) {
 	// Perform lexical search
-	hybridResults, err := llm.performLexicalSearch(prefix, searchQuery, rowCount, ScoreThreshold)
+	hybridResults, err := llm.performLexicalSearch(ctx, prefix, searchQuery, rowCount, ScoreThreshold)
 	if err != nil {
 		return nil, fmt.Errorf("lexical search failed: %v", err)
 	}
@@ -703,9 +765,13 @@ func (llm *LLMContainer) performLexicalSearchOnly(prefix, searchQuery string, ro
 //   - []schema.Document: The retrieved relevant documents.
 //   - error: An error if the search fails.
 func (llm *LLMContainer) SemanticSearch(prefix, searchQuery string, rowCount int, ScoreThreshold float32) ([]schema.Document, error) {
+	return llm.semanticSearch(context.Background(), prefix, searchQuery, rowCount, ScoreThreshold)
+}
+
+func (llm *LLMContainer) semanticSearch(ctx context.Context, prefix, searchQuery string, rowCount int, ScoreThreshold float32) ([]schema.Document, error) {
 	// Use hybrid search for better accuracy
 	config := DefaultHybridSearchConfig()
 	config.MaxResults = rowCount * 2 // Get more results for better fusion
 
-	return llm.HybridSearch(prefix, searchQuery, rowCount, ScoreThreshold, &config)
+	return llm.hybridSearch(ctx, prefix, searchQuery, rowCount, ScoreThreshold, &config)
 }

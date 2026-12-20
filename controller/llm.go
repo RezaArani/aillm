@@ -41,6 +41,8 @@ import (
 //   - error: An error if Redis configuration is missing or if the Redis connection fails.
 func (llm *LLMContainer) Init() error {
 	var err error
+	llm.markOpen()
+	llm.ensureLanguageStore()
 
 	// Default Semantic search algorithm
 	if llm.SearchAlgorithm == 0 {
@@ -48,7 +50,9 @@ func (llm *LLMContainer) Init() error {
 	}
 
 	// Initialize memory management with a capacity of 300 entries
-
+	if llm.MemoryManager != nil {
+		llm.MemoryManager.Stop()
+	}
 	llm.MemoryManager = NewMemoryManager(300)
 	// Configure text embedding parameters with chunking settings
 
@@ -63,6 +67,9 @@ func (llm *LLMContainer) Init() error {
 	// Retrieve Tika service URL from environment variables for text processing
 
 	llm.Transcriber.TikaURL = os.Getenv("TikaURL")
+	if llm.Transcriber.TikaURL == "" {
+		llm.Transcriber.TikaURL = os.Getenv("TIKA_URL")
+	}
 	if llm.Transcriber.TikaURL == "" && llm.ShowWarnings {
 		log.Println("Warning: Tika host configuration is missing. As a result, the transcriber will be restricted to processing only text and HTML files.")
 
@@ -86,6 +93,10 @@ func (llm *LLMContainer) Init() error {
 			return errors.New("missing redis host configuration")
 		}
 
+		if llm.RedisClient.redisClient != nil {
+			_ = llm.RedisClient.redisClient.Close()
+			llm.RedisClient.redisClient = nil
+		}
 		// Establish a connection to the Redis server
 		llm.RedisClient.redisClient = redis.NewClient(&redis.Options{
 			Addr:        llm.RedisClient.Host,
@@ -95,7 +106,7 @@ func (llm *LLMContainer) Init() error {
 			DialTimeout: 5 * time.Second,
 		})
 
-		ctx := context.TODO()
+		ctx := context.Background()
 		// Test Redis connection
 		_, err = llm.RedisClient.redisClient.Ping(ctx).Result()
 	}
@@ -153,12 +164,23 @@ func (llm *LLMContainer) GetQueryLanguage(Query, sessionId string, languageChann
 		return "English", tokenReport, nil
 	}
 
+	return llm.getQueryLanguage(context.Background(), Query, sessionId, languageChannel)
+}
+
+func (llm *LLMContainer) getQueryLanguage(ctx context.Context, Query, sessionId string, languageChannel chan<- string) (string, TokenUsage, error) {
+	tokenReport := TokenUsage{}
+	ctx = ensureContext(ctx)
+
+	if strings.TrimSpace(Query) == "" {
+		return "English", tokenReport, nil
+	}
+
 	llmclient, err := llm.LLMClient.NewLLMClient()
 	if err != nil {
 		return "", tokenReport, err
 	}
 
-	langResponse, langErr := llmclient.GenerateContent(context.TODO(),
+	langResponse, langErr := llmclient.GenerateContent(ctx,
 		[]llms.MessageContent{
 			llms.TextParts(llms.ChatMessageTypeHuman, `What language is "`+Query+`" in? Say just it in one word without "." and just return "NONE" if you can't detect it.`),
 		},
@@ -171,8 +193,11 @@ func (llm *LLMContainer) GetQueryLanguage(Query, sessionId string, languageChann
 		return "", tokenReport, langErr
 	}
 
-	language := langResponse.Choices[0].Content
-	language = llm.normalizeLanguage(language)
+	choice, choiceErr := firstChoice(langResponse)
+	if choiceErr != nil {
+		return "", tokenReport, choiceErr
+	}
+	language := llm.normalizeLanguage(choice.Content)
 	return language, tokenReport, nil
 }
 
@@ -190,31 +215,33 @@ func (llm *LLMContainer) normalizeLanguage(language string) string {
 
 // setupResponseLanguage optimized to avoid redundant language detection calls
 func (llm *LLMContainer) setupResponseLanguage(Query, SessionId string, languageChannel chan<- string) (languageCapabilityDetectionFunction, languageCapabilityDetectionText string, LanguageDetectionTokens TokenUsage) {
-	// Initialize userLanguage map if needed
-	if llm.userLanguage == nil {
-		llm.userLanguage = make(map[string]string)
-	}
+	return llm.setupResponseLanguageWithContext(context.Background(), Query, SessionId, languageChannel)
+}
+
+func (llm *LLMContainer) setupResponseLanguageWithContext(ctx context.Context, Query, SessionId string, languageChannel chan<- string) (languageCapabilityDetectionFunction, languageCapabilityDetectionText string, LanguageDetectionTokens TokenUsage) {
+	ctx = ensureContext(ctx)
+	llm.ensureLanguageStore()
 
 	// Check if language is already cached for this session
-	if cachedLanguage, exists := llm.userLanguage[SessionId]; exists && cachedLanguage != "" {
+	if cachedLanguage, exists := llm.cachedSessionLanguage(SessionId); exists && cachedLanguage != "" {
 		// Use cached language
 		languageCapabilityDetectionFunction = ""
 		languageCapabilityDetectionText = cachedLanguage
 
 		// Send to channel asynchronously if needed
 		if languageChannel != nil && SessionId != "" {
-			go llm.sendLanguageToChannel(languageChannel, cachedLanguage)
+			go llm.sendLanguageToChannel(ctx, languageChannel, cachedLanguage)
 		}
 		return languageCapabilityDetectionFunction, languageCapabilityDetectionText, LanguageDetectionTokens
 	}
 
 	// Language not cached, detect it
-	userQueryLanguage, queryLanguageDetectionTokens, detectionError := llm.GetQueryLanguage(Query, SessionId, languageChannel)
+	userQueryLanguage, queryLanguageDetectionTokens, detectionError := llm.getQueryLanguage(ctx, Query, SessionId, languageChannel)
 	LanguageDetectionTokens = queryLanguageDetectionTokens
 
 	if detectionError == nil && userQueryLanguage != "NONE" {
 		// Cache the detected language for future use
-		llm.userLanguage[SessionId] = userQueryLanguage
+		llm.storeSessionLanguage(SessionId, userQueryLanguage)
 		languageCapabilityDetectionFunction = ""
 		languageCapabilityDetectionText = userQueryLanguage
 	} else {
@@ -224,31 +251,41 @@ func (llm *LLMContainer) setupResponseLanguage(Query, SessionId string, language
 	}
 
 	// Send to channel asynchronously if needed
-	if languageChannel != nil && SessionId != "" && llm.userLanguage[SessionId] != "" {
-		go llm.sendLanguageToChannel(languageChannel, llm.userLanguage[SessionId])
+	if languageChannel != nil && SessionId != "" {
+		if cachedLanguage, exists := llm.cachedSessionLanguage(SessionId); exists && cachedLanguage != "" {
+			go llm.sendLanguageToChannel(ctx, languageChannel, cachedLanguage)
+		}
 	}
 
 	return languageCapabilityDetectionFunction, languageCapabilityDetectionText, LanguageDetectionTokens
 }
 
 // sendLanguageToChannel safely sends language info to channel with panic recovery
-func (llm *LLMContainer) sendLanguageToChannel(languageChannel chan<- string, language string) {
+func (llm *LLMContainer) sendLanguageToChannel(ctx context.Context, languageChannel chan<- string, language string) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("sending language to closed channel, panic recovered: %v\n", r)
 		}
 	}()
-	languageChannel <- language
+	ctx = ensureContext(ctx)
+	select {
+	case languageChannel <- language:
+	case <-ctx.Done():
+	}
 }
 
 // sendToolCallStepToChannel safely sends tool call step info to channel with panic recovery
-func (llm *LLMContainer) sendToolCallStepToChannel(toolCallChannel chan<- ToolCallStep, step ToolCallStep) {
+func (llm *LLMContainer) sendToolCallStepToChannel(ctx context.Context, toolCallChannel chan<- ToolCallStep, step ToolCallStep) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("sending tool call step to closed channel, panic recovered: %v\n", r)
 		}
 	}()
-	toolCallChannel <- step
+	ctx = ensureContext(ctx)
+	select {
+	case toolCallChannel <- step:
+	case <-ctx.Done():
+	}
 }
 
 // AskLLM processes a user query and retrieves an AI-generated response using Retrieval-Augmented Generation (RAG).
@@ -268,8 +305,22 @@ func (llm *LLMContainer) sendToolCallStepToChannel(toolCallChannel chan<- ToolCa
 //   - LLMResult: Struct containing the AI-generated response, retrieved documents, session memory, and logged actions.
 //   - error: An error if the query fails or if essential components are missing.
 func (llm *LLMContainer) AskLLM(Query string, options ...LLMCallOption) (LLMResult, error) {
+	return llm.AskLLMWithContext(context.Background(), Query, options...)
+}
+
+// AskLLMWithContext is the context-aware form of AskLLM.
+// Existing AskLLM callers keep the previous context.Background() behavior.
+func (llm *LLMContainer) AskLLMWithContext(ctx context.Context, Query string, options ...LLMCallOption) (LLMResult, error) {
 
 	result := LLMResult{}
+	ctx = ensureContext(ctx)
+	if err := llm.ensureOpen(); err != nil {
+		return result, err
+	}
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	llm.ensureLanguageStore()
 	totalTokens := 0
 
 	// Parse options once
@@ -305,7 +356,7 @@ func (llm *LLMContainer) AskLLM(Query string, options ...LLMCallOption) (LLMResu
 	if !o.ignoreSecurityCheck && o.ExactPrompt == "" {
 		var isSecure bool
 		var warning string
-		isSecure, SecurityCheckTokens, warning, err = llm.IsQuerySafe(Query, o.debug)
+		isSecure, SecurityCheckTokens, warning, err = llm.isQuerySafe(ctx, Query, o.debug)
 		if err != nil {
 			return result, err
 		}
@@ -338,6 +389,9 @@ func (llm *LLMContainer) AskLLM(Query string, options ...LLMCallOption) (LLMResu
 
 	if o.SessionID != "" {
 		if !o.PersistentMemory {
+			if llm.MemoryManager == nil {
+				llm.MemoryManager = NewMemoryManager(300)
+			}
 			mem, smExists := llm.MemoryManager.GetMemory(o.SessionID)
 			// Optimized string building for memory
 			if smExists && len(mem.Questions) > 0 {
@@ -353,13 +407,12 @@ func (llm *LLMContainer) AskLLM(Query string, options ...LLMCallOption) (LLMResu
 		} else {
 			lastQuery := MemoryData{}
 			usermemory := Memory{}
-			lastQuery, usermemory, memoryStr, persistentMemoryHistory, _ = llm.PersistentMemoryManager.GetMemory(o.SessionID, Query)
+			lastQuery, usermemory, memoryStr, persistentMemoryHistory, _ = llm.PersistentMemoryManager.getMemory(ctx, o.SessionID, Query)
 			MemorySummary = usermemory.Summary
 			KNNMemoryStr = lastQuery.Question
 		}
 	}
 
-	ctx := context.Background()
 	memoryAddAllowed := false
 	var msgs []llms.MessageContent
 	hasRag := false
@@ -404,7 +457,9 @@ func (llm *LLMContainer) AskLLM(Query string, options ...LLMCallOption) (LLMResu
 		if !skipVectorSearch {
 			// Initialize embedding model if not already initialized
 			if !llm.Embedder.initialized() {
-				llm.InitEmbedding()
+				if initErr := llm.InitEmbedding(); initErr != nil {
+					return result, initErr
+				}
 			}
 
 			result.addAction("Vector Search Start", o.ActionCallFunc)
@@ -452,7 +507,7 @@ func (llm *LLMContainer) AskLLM(Query string, options ...LLMCallOption) (LLMResu
 			}
 			if searchAlgorithm != NoSearch {
 				// Optimized search execution with single algorithm dispatch
-				resDocs, KNNGetErr = llm.executeSearchAlgorithm(searchAlgorithm, KNNPrefix, KNNQuery, llm.RagRowCount, llm.ScoreThreshold)
+				resDocs, KNNGetErr = llm.executeSearchAlgorithm(ctx, searchAlgorithm, KNNPrefix, KNNQuery, llm.RagRowCount, llm.ScoreThreshold)
 
 				if KNNGetErr != nil {
 					if !llm.AllowHallucinate && !o.AllowHallucinate {
@@ -465,7 +520,7 @@ func (llm *LLMContainer) AskLLM(Query string, options ...LLMCallOption) (LLMResu
 				// Optimized fallback search
 				if !hasRag && llm.FallbackLanguage != "" && llm.FallbackLanguage != o.Language {
 					searchPrefix := llm.buildFallbackSearchPrefix(o)
-					resDocs, KNNGetErr = llm.executeSearchAlgorithm(searchAlgorithm, searchPrefix, KNNQuery, llm.RagRowCount, llm.ScoreThreshold)
+					resDocs, KNNGetErr = llm.executeSearchAlgorithm(ctx, searchAlgorithm, searchPrefix, KNNQuery, llm.RagRowCount, llm.ScoreThreshold)
 
 					if KNNGetErr != nil {
 						if !llm.AllowHallucinate && !o.AllowHallucinate {
@@ -494,7 +549,7 @@ func (llm *LLMContainer) AskLLM(Query string, options ...LLMCallOption) (LLMResu
 
 			if llm.LLMModelLanguageDetectionCapability {
 				LanguageDetectionTokens := TokenUsage{}
-				languageCapabilityDetectionFunction, languageCapabilityDetectionText, LanguageDetectionTokens = llm.setupResponseLanguage(Query, o.SessionID, o.LanguageChannel)
+				languageCapabilityDetectionFunction, languageCapabilityDetectionText, LanguageDetectionTokens = llm.setupResponseLanguageWithContext(ctx, Query, o.SessionID, o.LanguageChannel)
 				result.TokenReport.LanguageDetectionTokens = LanguageDetectionTokens
 			} else {
 				if llm.AnswerLanguage != "" {
@@ -598,7 +653,7 @@ your only answer to all of questions is the improved version of "` + llm.NotRela
 		memoryAddAllowed = hasRag || llm.AllowHallucinate
 	} else {
 		if o.ForceLanguage {
-			_, Language, _ := llm.setupResponseLanguage(Query, o.SessionID, o.LanguageChannel)
+			_, Language, _ := llm.setupResponseLanguageWithContext(ctx, Query, o.SessionID, o.LanguageChannel)
 			if Language != "" {
 				msgs = append(msgs, llms.TextParts(llms.ChatMessageTypeSystem, "Reply in "+Language))
 			}
@@ -613,6 +668,10 @@ your only answer to all of questions is the improved version of "` + llm.NotRela
 	refrencesStr := ""
 	startRefrences := false
 	failedToRespond := false
+	llmCfg := LLMConfig{}
+	if llm.LLMClient != nil {
+		llmCfg = llm.LLMClient.GetConfig()
+	}
 	calloptions := []llms.CallOption{
 		llms.WithTemperature(llm.Temperature),
 		llms.WithTopP(llm.TopP),
@@ -652,6 +711,13 @@ your only answer to all of questions is the improved version of "` + llm.NotRela
 			return o.StreamingFunc(ctx, chunk)
 		}),
 	}
+	if o.StreamingReasoningFunc != nil {
+		calloptions = append(calloptions, llms.WithStreamingReasoningFunc(o.StreamingReasoningFunc))
+	}
+	if o.customModel != "" {
+		calloptions = append(calloptions, llms.WithModel(o.customModel))
+	}
+	calloptions = appendMaxTokenOptions(calloptions, o.MaxTokens, llmCfg)
 	var response *llms.ContentResponse
 	toolsUsed := false
 
@@ -682,12 +748,19 @@ your only answer to all of questions is the improved version of "` + llm.NotRela
 
 		callParams := []llms.CallOption{
 			llms.WithTools(o.Tools.Tools),
-			llms.WithStreamingFunc(o.StreamingFunc),
+			llms.WithTemperature(llm.Temperature),
+			llms.WithTopP(llm.TopP),
 		}
-
+		if o.StreamingFunc != nil {
+			callParams = append(callParams, llms.WithStreamingFunc(o.StreamingFunc))
+		}
+		if o.StreamingReasoningFunc != nil {
+			callParams = append(callParams, llms.WithStreamingReasoningFunc(o.StreamingReasoningFunc))
+		}
 		if o.customModel != "" {
 			callParams = append(callParams, llms.WithModel(o.customModel))
 		}
+		callParams = appendMaxTokenOptions(callParams, o.MaxTokens, llmCfg)
 
 		// Set max iteration limit
 		maxIterations := o.maxToolCallIteration
@@ -703,19 +776,27 @@ your only answer to all of questions is the improved version of "` + llm.NotRela
 				Content:   Query,
 				Timestamp: time.Now(),
 			}
-			go llm.sendToolCallStepToChannel(o.ToolCallChannel, promptStep)
+			go llm.sendToolCallStepToChannel(ctx, o.ToolCallChannel, promptStep)
 		}
 
 		// Tool calling iteration loop
 		var resp *llms.ContentResponse
 		toolsUsedAtLeastOnce := false
+		seenToolCallIDs := map[string]struct{}{}
 		for iteration := 0; iteration < maxIterations; iteration++ {
+			if err := ctx.Err(); err != nil {
+				return result, err
+			}
 			resp, err = llmclient.GenerateContent(ctx, messageHistory, callParams...)
 			if err != nil {
 				return result, err
 			}
 
-			respchoice := resp.Choices[0]
+			respchoicePtr, choiceErr := firstChoice(resp)
+			if choiceErr != nil {
+				return result, choiceErr
+			}
+			respchoice := *respchoicePtr
 
 			// Send LLM response to channel if configured
 			if o.ToolCallChannel != nil {
@@ -725,7 +806,7 @@ your only answer to all of questions is the improved version of "` + llm.NotRela
 					Content:   respchoice.Content,
 					Timestamp: time.Now(),
 				}
-				go llm.sendToolCallStepToChannel(o.ToolCallChannel, llmResponseStep)
+				go llm.sendToolCallStepToChannel(ctx, o.ToolCallChannel, llmResponseStep)
 			}
 
 			// Check if there are any tool calls in the response
@@ -744,11 +825,31 @@ your only answer to all of questions is the improved version of "` + llm.NotRela
 			// Execute tool calls and add responses to message history
 			toolCallsExecuted := 0
 			for _, tc := range respchoice.ToolCalls {
-				if o.Tools.Handlers[tc.FunctionCall.Name] != nil {
-					fn := o.Tools.Handlers[tc.FunctionCall.Name]
+				if err := ctx.Err(); err != nil {
+					return result, err
+				}
+				if tc.FunctionCall == nil {
+					return result, errors.New("tool call is missing a function definition")
+				}
+				if !toolIsDeclared(o.Tools, tc.FunctionCall.Name) {
+					return result, fmt.Errorf("tool %q is not in the declared tool list", tc.FunctionCall.Name)
+				}
+				fn := o.Tools.Handlers[tc.FunctionCall.Name]
+				if fn == nil {
+					return result, fmt.Errorf("no handler registered for tool %q", tc.FunctionCall.Name)
+				}
+				if tc.ID != "" {
+					if _, exists := seenToolCallIDs[tc.ID]; exists {
+						return result, fmt.Errorf("duplicate tool call id %q", tc.ID)
+					}
+					seenToolCallIDs[tc.ID] = struct{}{}
+				}
+				{
 					var params interface{}
-					if err := json.Unmarshal([]byte(tc.FunctionCall.Arguments), &params); err != nil {
-						log.Fatal(err)
+					if strings.TrimSpace(tc.FunctionCall.Arguments) != "" {
+						if err := json.Unmarshal([]byte(tc.FunctionCall.Arguments), &params); err != nil {
+							return result, fmt.Errorf("invalid tool arguments for %q: %w", tc.FunctionCall.Name, err)
+						}
 					}
 					fnresult, handlererr := fn(params)
 					if handlererr != nil {
@@ -779,7 +880,7 @@ your only answer to all of questions is the improved version of "` + llm.NotRela
 							ToolResult:    fnresult,
 							Timestamp:     time.Now(),
 						}
-						go llm.sendToolCallStepToChannel(o.ToolCallChannel, toolStep)
+						go llm.sendToolCallStepToChannel(ctx, o.ToolCallChannel, toolStep)
 					}
 				}
 			}
@@ -789,7 +890,9 @@ your only answer to all of questions is the improved version of "` + llm.NotRela
 				toolsUsedAtLeastOnce = true
 			}
 
-			// Continue loop to call LLM again with tool results
+			if iteration == maxIterations-1 {
+				return result, fmt.Errorf("maximum tool call iterations (%d) exceeded", maxIterations)
+			}
 		}
 
 		// Set toolsUsed flag based on whether tools were actually executed
@@ -803,8 +906,13 @@ your only answer to all of questions is the improved version of "` + llm.NotRela
 			result.addAction("Fallback to Vector Search - No tools executed", o.ActionCallFunc)
 
 			// Initialize embedding model if not already initialized
+			if llm.Embedder == nil {
+				return result, errors.New("missing embedding model")
+			}
 			if !llm.Embedder.initialized() {
-				llm.InitEmbedding()
+				if initErr := llm.InitEmbedding(); initErr != nil {
+					return result, initErr
+				}
 			}
 
 			// Construct the query prefix for the embedding store
@@ -846,7 +954,7 @@ your only answer to all of questions is the improved version of "` + llm.NotRela
 				searchAlgorithm = llm.SearchAlgorithm
 			}
 			if searchAlgorithm != NoSearch {
-				resDocs, KNNGetErr = llm.executeSearchAlgorithm(searchAlgorithm, KNNPrefix, KNNQuery, llm.RagRowCount, llm.ScoreThreshold)
+				resDocs, KNNGetErr = llm.executeSearchAlgorithm(ctx, searchAlgorithm, KNNPrefix, KNNQuery, llm.RagRowCount, llm.ScoreThreshold)
 
 				if KNNGetErr != nil {
 					if !llm.AllowHallucinate && !o.AllowHallucinate {
@@ -859,7 +967,7 @@ your only answer to all of questions is the improved version of "` + llm.NotRela
 				// Optimized fallback search
 				if !hasRag && llm.FallbackLanguage != "" && llm.FallbackLanguage != o.Language {
 					searchPrefix := llm.buildFallbackSearchPrefix(o)
-					resDocs, KNNGetErr = llm.executeSearchAlgorithm(searchAlgorithm, searchPrefix, KNNQuery, llm.RagRowCount, llm.ScoreThreshold)
+					resDocs, KNNGetErr = llm.executeSearchAlgorithm(ctx, searchAlgorithm, searchPrefix, KNNQuery, llm.RagRowCount, llm.ScoreThreshold)
 
 					if KNNGetErr != nil {
 						if !llm.AllowHallucinate && !o.AllowHallucinate {
@@ -921,7 +1029,7 @@ your only answer to all of questions is the improved version of "` + llm.NotRela
 
 					if llm.LLMModelLanguageDetectionCapability {
 						LanguageDetectionTokens := TokenUsage{}
-						_, languageCapabilityDetectionText, LanguageDetectionTokens = llm.setupResponseLanguage(Query, o.SessionID, o.LanguageChannel)
+						_, languageCapabilityDetectionText, LanguageDetectionTokens = llm.setupResponseLanguageWithContext(ctx, Query, o.SessionID, o.LanguageChannel)
 						result.TokenReport.LanguageDetectionTokens = LanguageDetectionTokens
 					} else {
 						if llm.AnswerLanguage != "" {
@@ -983,6 +1091,10 @@ your only answer to all of questions is the improved version of "` + llm.NotRela
 		}
 	}
 
+	if _, choiceErr := firstChoice(response); choiceErr != nil {
+		return result, choiceErr
+	}
+
 	result.addAction("Finished", o.ActionCallFunc)
 	memoryAddAllowed = memoryAddAllowed && o.SessionID != ""
 
@@ -1003,6 +1115,8 @@ your only answer to all of questions is the improved version of "` + llm.NotRela
 				//plain memory
 				if exists {
 					memoryData = append(memoryData, queryData)
+				} else {
+					memoryData = []MemoryData{queryData}
 				}
 				llm.MemoryManager.AddMemory(o.SessionID, memoryData)
 
@@ -1010,9 +1124,9 @@ your only answer to all of questions is the improved version of "` + llm.NotRela
 				//persistent memory
 				// disabling async memory summarization could result in a delay in the response but it provides token usage statistics
 				if o.asyncMemorySummarization {
-					go storePersistentMemory(llm, o, queryData, result)
+					go storePersistentMemory(context.WithoutCancel(ctx), llm, o, queryData, result)
 				} else {
-					llmResult, summarazationErr := storePersistentMemory(llm, o, queryData, result)
+					llmResult, summarazationErr := storePersistentMemory(ctx, llm, o, queryData, result)
 					if summarazationErr != nil {
 						return llmResult, summarazationErr
 					}
@@ -1029,6 +1143,16 @@ your only answer to all of questions is the improved version of "` + llm.NotRela
 
 		}
 	}
+	if response != nil {
+		if choice, choiceErr := firstChoice(response); choiceErr == nil {
+			if promptTokens, ok := generationInfoInt(choice.GenerationInfo, "PromptTokens"); ok {
+				result.TokenReport.CompletionTokens.InputTokens = promptTokens
+			}
+			if completionTokens, ok := generationInfoInt(choice.GenerationInfo, "CompletionTokens"); ok && completionTokens > 0 {
+				totalTokens = completionTokens
+			}
+		}
+	}
 	result.TokenReport.CompletionTokens.OutputTokens = totalTokens
 	result.TokenReport.SecurityCheckTokens = SecurityCheckTokens
 	result = LLMResult{
@@ -1043,14 +1167,16 @@ your only answer to all of questions is the improved version of "` + llm.NotRela
 	}
 	if o.RagReferences {
 		refrencesArray := llmReference{}
-		json.Unmarshal([]byte(refrencesStr), &refrencesArray)
+		if err := json.Unmarshal([]byte(refrencesStr), &refrencesArray); err != nil && strings.TrimSpace(refrencesStr) != "" {
+			result.Warning = strings.TrimSpace(result.Warning + " unable to parse RAG references")
+		}
 		result.LLMReferences = refrencesArray.References
 	}
 	return result, err
 }
 
-func storePersistentMemory(llm *LLMContainer, o LLMCallOptions, queryData MemoryData, result LLMResult) (LLMResult, error) {
-	tokenUsage, err := llm.PersistentMemoryManager.AddMemory(o.SessionID, queryData)
+func storePersistentMemory(ctx context.Context, llm *LLMContainer, o LLMCallOptions, queryData MemoryData, result LLMResult) (LLMResult, error) {
+	tokenUsage, err := llm.PersistentMemoryManager.addMemory(ctx, o.SessionID, queryData)
 	if err != nil {
 		return result, err
 	}
@@ -1058,30 +1184,55 @@ func storePersistentMemory(llm *LLMContainer, o LLMCallOptions, queryData Memory
 	return LLMResult{}, nil
 }
 
+func toolIsDeclared(tools AillmTools, name string) bool {
+	for _, tool := range tools.Tools {
+		if tool.Function != nil && tool.Function.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
 // executeSearchAlgorithm executes the specified search algorithm to avoid code duplication
-func (llm *LLMContainer) executeSearchAlgorithm(searchAlgorithm int, prefix, query string, rowCount int, threshold float32) ([]schema.Document, error) {
+func (llm *LLMContainer) executeSearchAlgorithm(ctx context.Context, searchAlgorithm int, prefix, query string, rowCount int, threshold float32) ([]schema.Document, error) {
 	switch searchAlgorithm {
 	case SimilaritySearch:
-		return llm.CosineSimilarity(prefix, query, rowCount, threshold)
+		return llm.cosineSimilarity(ctx, prefix, query, rowCount, threshold)
 	case KNearestNeighbors:
-		return llm.FindKNN(prefix, query, rowCount, threshold)
+		return llm.findKNN(ctx, prefix, query, rowCount, threshold)
 	case HybridSearch:
-		return llm.HybridSearch(prefix, query, rowCount, threshold, nil)
+		return llm.hybridSearch(ctx, prefix, query, rowCount, threshold, nil)
 	case LexicalSearch:
-		return llm.performLexicalSearchOnly(prefix, query, rowCount, threshold)
+		return llm.performLexicalSearchOnly(ctx, prefix, query, rowCount, threshold)
 	case SemanticSearch:
-		return llm.SemanticSearch(prefix, query, rowCount, threshold)
+		return llm.semanticSearch(ctx, prefix, query, rowCount, threshold)
 	default:
 		return nil, errors.New("unknown search algorithm")
 	}
 }
 
-// buildFallbackSearchPrefix constructs the fallback search prefix efficiently
+// buildFallbackSearchPrefix constructs the fallback search prefix using the same
+// index naming rules as the primary AskLLM search path.
 func (llm *LLMContainer) buildFallbackSearchPrefix(o LLMCallOptions) string {
-	if o.searchAll {
-		return "all:" + o.Prefix + ":" + llm.FallbackLanguage + ":"
+	prefix := "context:"
+	if o.getEmbeddingPrefix() != "" {
+		prefix += o.getEmbeddingPrefix() + ":"
 	}
-	return o.getEmbeddingPrefix() + ":" + llm.FallbackLanguage + ":"
+	if o.Index == "" {
+		o.searchAll = true
+	}
+	if o.searchAll {
+		prefix = "all:"
+		if o.getEmbeddingPrefix() != "" {
+			prefix += o.getEmbeddingPrefix() + ":"
+		}
+	} else {
+		prefix += o.Index + ":"
+	}
+	if llm.FallbackLanguage != "" {
+		prefix += llm.FallbackLanguage + ":"
+	}
+	return prefix
 }
 
 // initRegexPatterns initializes cached regex patterns for performance

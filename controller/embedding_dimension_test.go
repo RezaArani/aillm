@@ -182,4 +182,53 @@ func TestOpenAIChatRequestIgnoresEmbeddingDimension(t *testing.T) {
 	if _, hasDimensions := gotBody["dimensions"]; hasDimensions {
 		t.Fatalf("chat request included dimensions, body = %#v", gotBody)
 	}
+	if gotBody["model"] != "test-chat-model" {
+		t.Fatalf("chat model = %#v, want test-chat-model", gotBody["model"])
+	}
+}
+
+func TestOpenAIEmbeddingUsesConfiguredModelAndBaseURL(t *testing.T) {
+	var gotBody map[string]any
+	var gotPath string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read request body: %v", err)
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if err := json.Unmarshal(body, &gotBody); err != nil {
+			t.Errorf("decode request body: %v", err)
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"list","data":[{"object":"embedding","embedding":[0.1,0.2],"index":0}],"model":"custom-embed","usage":{"prompt_tokens":1,"total_tokens":1}}`))
+	}))
+	defer server.Close()
+
+	controller := &OpenAIController{
+		Config: LLMConfig{
+			Apiurl:   server.URL + "/v1",
+			AiModel:  "custom-embed",
+			APIToken: "test-token",
+		},
+	}
+	if _, err := controller.NewLLMClient(); err != nil {
+		t.Fatalf("NewLLMClient() error = %v", err)
+	}
+	embedder, err := controller.NewEmbedder()
+	if err != nil {
+		t.Fatalf("NewEmbedder() error = %v", err)
+	}
+	if _, err := embedder.EmbedQuery(context.Background(), "hello"); err != nil {
+		t.Fatalf("EmbedQuery() error = %v", err)
+	}
+	if gotPath != "/v1/embeddings" {
+		t.Fatalf("path = %q, want /v1/embeddings", gotPath)
+	}
+	if gotBody["model"] != "custom-embed" {
+		t.Fatalf("model = %#v, want custom-embed", gotBody["model"])
+	}
 }

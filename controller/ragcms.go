@@ -173,7 +173,13 @@ func (llm *LLMContainer) EmbeddText(Index string, Contents LLMEmbeddingContent, 
 		EmbeddingPrefix: o.getEmbeddingPrefix(),
 		Index:           Index,
 	}
-	ctx := context.TODO()
+	ctx := context.Background()
+	if err := llm.ensureOpen(); err != nil {
+		return result, err
+	}
+	if llm.RedisClient.redisClient == nil {
+		return result, fmt.Errorf("redis client is not initialized")
+	}
 	_, err := llm.RedisClient.redisClient.Ping(ctx).Result()
 	if err != nil {
 		return result, err
@@ -199,7 +205,7 @@ func (llm *LLMContainer) EmbeddText(Index string, Contents LLMEmbeddingContent, 
 	if Contents.Language == "" {
 		Contents.Language = o.Language
 	}
-	tempKeys, generalKeys, _, _, err := llm.embedText(o.getEmbeddingPrefix(), Contents.Language, Index, Contents.Title, llm.Transcriber.cleanupText(Contents.Text, o.CotextCleanup), Contents.Sources, Contents, o.LimitGeneralEmbedding, false, o.UseLLMToSplitText)
+	tempKeys, generalKeys, _, _, err := llm.embedTextWithContext(ctx, o.getEmbeddingPrefix(), Contents.Language, Index, Contents.Title, llm.Transcriber.cleanupText(Contents.Text, o.CotextCleanup), Contents.Sources, Contents, o.LimitGeneralEmbedding, false, o.UseLLMToSplitText)
 	if err != nil {
 		return result, err
 	}

@@ -172,4 +172,6 @@ results, err := llm.HybridSearch("prefix", "query", 5, 0.3, &config)
 
 **Status**: ✅ **Implementation Complete and Ready for Use**
 
-The hybrid search enhancement successfully transforms the basic vector search into a sophisticated, multi-algorithm search system while maintaining full backward compatibility. 
+The later LangChainGo migration kept this hybrid-search architecture unchanged. Search still uses the existing Redis vector indexes, lexical `FT.SEARCH` indexes, and public `AskLLM` options.
+
+The hybrid search enhancement transforms the basic vector search into a multi-algorithm search system while keeping the existing public search options and Redis index formats.

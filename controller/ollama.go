@@ -14,6 +14,11 @@
 package aillm
 
 import (
+	"fmt"
+	"net/url"
+	"strings"
+	"sync"
+
 	"github.com/tmc/langchaingo/embeddings"
 	"github.com/tmc/langchaingo/llms"
 	"github.com/tmc/langchaingo/llms/ollama"
@@ -30,6 +35,7 @@ import (
 type OllamaController struct {
 	Config        LLMConfig   // Configuration for the Ollama LLM service
 	LLMController *ollama.LLM // Instance of the Ollama LLM client
+	mu            sync.Mutex
 }
 
 // NewEmbedder initializes and returns an Ollama embedding model instance.
@@ -41,6 +47,8 @@ type OllamaController struct {
 //   - embeddings.Embedder: The initialized embedding model instance.
 //   - error: An error if the initialization fails.
 func (oc *OllamaController) NewEmbedder() (embeddings.Embedder, error) {
+	oc.mu.Lock()
+	defer oc.mu.Unlock()
 	return embeddings.NewEmbedder(oc.LLMController)
 }
 
@@ -53,6 +61,13 @@ func (oc *OllamaController) NewEmbedder() (embeddings.Embedder, error) {
 //   - llms.Model: The initialized LLM model instance.
 //   - error: An error if the initialization fails.
 func (oc *OllamaController) NewLLMClient() (llms.Model, error) {
+	if strings.TrimSpace(oc.Config.Apiurl) != "" {
+		if _, err := url.Parse(oc.Config.Apiurl); err != nil {
+			return nil, fmt.Errorf("invalid ollama server URL: %w", err)
+		}
+	}
+	oc.mu.Lock()
+	defer oc.mu.Unlock()
 	var err error
 	oc.LLMController, err = ollama.New(ollama.WithServerURL(oc.Config.Apiurl), ollama.WithModel(oc.Config.AiModel))
 	return oc.LLMController, err
@@ -66,6 +81,8 @@ func (oc *OllamaController) NewLLMClient() (llms.Model, error) {
 // Returns:
 //   - bool: True if the LLMController is initialized, otherwise false.
 func (oc *OllamaController) initialized() bool {
+	oc.mu.Lock()
+	defer oc.mu.Unlock()
 	return oc.LLMController != nil
 }
 

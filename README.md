@@ -1,9 +1,11 @@
 # **Golang RAG/LLM framework with Memory and Transcriber - All-in-One Platform**
   
 
-This project is an easy to use **RAG (Retrieval-Augmented Generation)** system that combines an **LLM client with memory**, **text embedding**, and **document transcription** in a single easy-to-configure platform  framework over [LangChain Go](https://github.com/tmc/langchaingo).
+This project is an easy to use **RAG (Retrieval-Augmented Generation)** system that combines an **LLM client with memory**, **text embedding**, and **document transcription** in a single easy-to-configure platform framework over the official [LangChain Go](https://github.com/tmc/langchaingo) library.
 
-It offers seamless **compatibility with OLLAMA and OpenAI**, making it an excellent choice for chatbot applications.
+It supports **Ollama**, **OpenAI**, and **OpenAI-compatible** HTTP APIs such as DeepInfra. Compatibility depends on the provider implementing the endpoints and streaming format used by the selected client.
+
+**Minimum Go version:** 1.26.0. Use Go 1.26.12 or a later 1.26 patch when building.
 
   
 
@@ -14,7 +16,7 @@ It offers seamless **compatibility with OLLAMA and OpenAI**, making it an excell
 
 - Supports both synchronous and streaming interactions with LLMs.
 
-- Fully compatible with **OLLAMA** and **OpenAI**, ensuring smooth chatbot integration.
+- Compatible with **Ollama**, **OpenAI**, and OpenAI-compatible providers that implement chat completions, embeddings, and SSE streaming.
 
   
 
@@ -81,7 +83,20 @@ embeddingClient := &aillm.OpenAIController{
 }
 ```
 
-If you change the embedding dimension, rebuild the Redis/vector indexes. Existing stored vectors keep the previous size and will not match newly generated embeddings.
+If you change the embedding dimension, rebuild the Redis/vector indexes. Existing stored vectors keep the previous size and will not match newly generated embeddings. AILLM now compares the current embedding length with an existing index dimension and returns an error instead of writing or searching mixed vectors. AILLM does not automatically delete, rebuild, or migrate Redis indexes.
+
+Identical vector dimensions do not guarantee semantic compatibility between embedding models. Existing Redis indexes store vector dimension, not the embedding provider or model name. Changing the embedding model can require reindexing even when dimensions remain unchanged.
+
+Negative `EmbeddingDimension` values are rejected. A zero value omits the `dimensions` parameter.
+
+### OpenAI-compatible providers
+`OpenAIController` is the shared client for OpenAI and OpenAI-compatible hosts. Set `LLMConfig.Apiurl` to the provider base URL, `APIToken` to the provider key, and `AiModel` to the chat or embedding model. Chat and embedding models can be configured independently by using two controller instances, as shown in `examples/22.DeepInfra`.
+
+Empty `Apiurl` keeps the default OpenAI base URL. Custom base URLs are passed through to LangChainGo. Streaming uses the official LangChainGo SSE parser, which ignores comment lines that begin with `:`.
+
+Official LangChainGo may skip malformed SSE JSON and may return accumulated content if the stream ends before `[DONE]`. AILLM currently treats that accumulated content as a successful response. Applications that require complete generations should treat streaming completions as provider-dependent and should not assume AILLM can detect every truncated stream through the public upstream API.
+
+Not every OpenAI-compatible provider implements every OpenAI parameter. When `WithMaxTokens` is used, official OpenAI hosts receive `max_completion_tokens` and other hosts default to `max_tokens`. Set `LLMConfig.MaxTokensField` to `max_tokens` or `max_completion_tokens` when a provider needs an explicit field.
 
   
 
@@ -198,7 +213,7 @@ import (
 	"log"
 
 	aillm "github.com/RezaArani/aillm/controller"
-	"github.com/tmc/langchaingo/tools"
+	"github.com/tmc/langchaingo/llms"
 )
 
 func main() {
@@ -206,7 +221,7 @@ func main() {
 	llmclient := &aillm.OpenAIController{
 		Config: aillm.LLMConfig{
 			Apiurl:   "https://api.openai.com/v1",
-			AiModel:  "gpt-4",
+			AiModel:  "gpt-4o",
 			APIToken: "your-openai-api-token",
 		},
 	}
@@ -222,17 +237,26 @@ func main() {
 	llm.Init()
 	
 	// Define tools
-	weatherTool := tools.Tool{
-		Name:        "get_weather",
-		Description: "Get current weather for a location",
-		// ... tool configuration
+	weatherTool := llms.Tool{
+		Type: "function",
+		Function: &llms.FunctionDefinition{
+			Name:        "get_weather",
+			Description: "Get current weather for a location",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"location": map[string]any{"type": "string"},
+				},
+				"required": []string{"location"},
+			},
+		},
 	}
-	
+
 	// Tools will be used if applicable, otherwise falls back to RAG
 	result, err := llm.AskLLM(
 		"What's the weather like in Tokyo?",
-		llm.WithTools(aillm.ToolsConfig{
-			Tools:    []tools.Tool{weatherTool},
+		llm.WithTools(aillm.AillmTools{
+			Tools: []llms.Tool{weatherTool},
 			Handlers: map[string]func(interface{}) (string, error){
 				"get_weather": handleWeatherRequest,
 			},
@@ -269,7 +293,7 @@ func main() {
 	llmclient := &aillm.OpenAIController{
 		Config: aillm.LLMConfig{
 			Apiurl:   "https://api.openai.com/v1",
-			AiModel:  "gpt-4-vision-preview",
+			AiModel:  "gpt-4o",
 			APIToken: "your-openai-api-token",
 		},
 	}
@@ -290,10 +314,36 @@ func main() {
 }
 ```
 
+## **Security limitations**
+- Query safety checks are prompt-based guardrails. They are not a substitute for deterministic authorization.
+- Tool handlers execute only when the tool is declared and a matching handler is registered. Model-generated tool requests are not treated as trusted commands.
+- A registered handler is not an authorization mechanism. Downstream applications must enforce permissions and approve side-effecting actions.
+- Retrieved documents are inserted into the prompt as context and can still contain prompt-injection text.
+- Redis credentials in connection URLs are encoded, but Redis passwords and API tokens must still be kept out of logs.
+- `AskLLM` uses `context.Background()`. Use `AskLLMWithContext` when cancellation or deadlines are required.
+- Legacy tool handlers use `func(interface{}) (string, error)` and cannot observe context cancellation.
+- Call `Close` only after in-flight work has stopped. Concurrent `Close` and `AskLLM` is not supported.
+- `LLMContainer` is copied by value in existing examples. Call `Close` on the original container. Closing a copy closes the shared Redis client.
+- Live provider compatibility has not been verified for this release candidate. Standard tests use mocks and disposable Redis.
+
+## **Testing**
+Unit tests use `httptest` servers and mocked LLM responses. They do not call paid providers.
+
+Real-provider checks are opt-in and must use environment variables such as `APITOKEN`, `DEEPINFRA_API_KEY`, `OPENAIAPITOKEN`, and `REDIS_HOST`. Redis integration tests require an isolated Redis Stack instance and are not part of the default unit-test run. See `testdata/redis/README.md`.
+
 ## **TODO**
 - Implement **parallelism** to optimize processing efficiency.
 - Enhance the chatbot integration by supporting additional LLM models.
 - Dockerized version with Reset Service and Websocket web server.
+
+### 📢 Recent Updates in v1.3.0-rc.1
+* **Official LangChainGo** - Migrated from the custom `github.com/RezaArani/langchaingo` fork to `github.com/tmc/langchaingo` v0.1.18
+* **Go 1.26** - Minimum Go version is now 1.26.0, with toolchain go1.26.12
+* **DeepInfra streaming** - SSE comments such as `: ping`, `: keep-alive`, and `: OPENROUTER PROCESSING` are ignored by the official upstream parser
+* **Reliability fixes** - Embedding initialization errors, empty model responses, malformed tool arguments, and tool iteration limits are now returned to the caller
+* **Dimension protection** - Existing Redis indexes are checked against newly generated embedding lengths before writes or searches
+* **Additive APIs** - `AskLLMWithContext`, `WithStreamingReasoningFunc`, `Close`, and `LLMConfig.MaxTokensField` were added without removing existing public API names
+* **Compatibility notes** - Unkeyed `LLMConfig` literals, `Close` ownership, embedding-model reindexing, and upstream streaming truncation are documented in `MIGRATION.md`
 
 ### 📢 Recent Updates in v1.2.18
 * **Optional embedding dimension** - `LLMConfig.EmbeddingDimension` lets OpenAI-compatible providers request a custom vector size through the `dimensions` parameter
