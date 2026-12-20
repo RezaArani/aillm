@@ -1,5 +1,26 @@
 # Changelog
 
+## v1.3.2 - 2026-12-20
+
+### Added
+- `LLMContainer.HelperLLMClient` and `LLMContainer.HelperModel` for internal helper tasks.
+- `LLMContainer.WithHelperModel` to override the helper model on a single `AskLLM` call.
+
+### Changed
+- Security checks, language detection, and persistent-memory summarization use the helper client/model when configured.
+- If no helper client or model is configured, helper tasks continue to use the main `LLMClient` and its configured model.
+
+### Compatibility
+- Existing `LLMContainer` and `LLMConfig` keyed literals keep compiling. New helper fields are optional and default to the previous single-model behavior.
+- `WithCustomModel` still affects the user-facing answer call only.
+- Helper-model failures are returned to the caller. AILLM does not fall back to the answer model.
+- Redis formats, embedding behavior, search ranking, and answer streaming are unchanged.
+
+## v1.3.1 - 2026-12-20
+
+### Fixed
+- Hybrid and semantic search now convert Redis cosine distance to similarity and normalize lexical scores onto a higher-is-better `[0, 1]` scale before ranking.
+
 ## v1.3.0-rc.1 - 2026-12-20
 
 ### Migration

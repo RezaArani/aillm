@@ -28,6 +28,8 @@ import (
 	"github.com/tmc/langchaingo/vectorstores/redisvector"
 )
 
+const vectorDistanceMetadataKey = "vector_distance"
+
 // HybridSearchResult represents a result from hybrid search with combined scores
 type HybridSearchResult struct {
 	Document     schema.Document
@@ -259,24 +261,38 @@ func (llm *LLMContainer) hybridSearch(ctx context.Context, prefix, searchQuery s
 		return nil, fmt.Errorf("lexical search failed: %v", err)
 	}
 
-	// Combine results using hybrid scoring
-	hybridResults := llm.combineSearchResults(vectorResults, lexicalResults, config)
+	hybridResults := llm.rankHybridResults(vectorResults, lexicalResults, config)
+	return documentsFromHybridResults(hybridResults, rowCount), nil
+}
 
-	// Sort by hybrid score (descending - higher scores are better)
+// rankHybridResults converts distances to similarities, normalizes lexical scores,
+// combines the two result sets, and sorts by HybridScore descending.
+func (llm *LLMContainer) rankHybridResults(vectorResults, lexicalResults []HybridSearchResult, config *HybridSearchConfig) []HybridSearchResult {
+	if config == nil {
+		defaultConfig := DefaultHybridSearchConfig()
+		config = &defaultConfig
+	}
+
+	hybridResults := llm.combineSearchResults(vectorResults, lexicalResults, config)
 	sort.Slice(hybridResults, func(i, j int) bool {
 		return hybridResults[i].HybridScore > hybridResults[j].HybridScore
 	})
+	return hybridResults
+}
 
-	// Convert to schema.Document slice and limit results
-	var finalResults []schema.Document
+// documentsFromHybridResults writes higher-is-better scores onto returned documents.
+func documentsFromHybridResults(hybridResults []HybridSearchResult, rowCount int) []schema.Document {
 	limit := rowCount
 	if limit > len(hybridResults) {
 		limit = len(hybridResults)
 	}
+	if limit < 0 {
+		limit = 0
+	}
 
+	finalResults := make([]schema.Document, 0, limit)
 	for i := 0; i < limit; i++ {
 		doc := hybridResults[i].Document
-		// Add hybrid score to metadata
 		if doc.Metadata == nil {
 			doc.Metadata = make(map[string]interface{})
 		}
@@ -287,8 +303,7 @@ func (llm *LLMContainer) hybridSearch(ctx context.Context, prefix, searchQuery s
 		doc.Score = float32(hybridResults[i].HybridScore)
 		finalResults = append(finalResults, doc)
 	}
-
-	return finalResults, nil
+	return finalResults
 }
 
 // performVectorSearch executes vector similarity search
@@ -337,18 +352,29 @@ func (llm *LLMContainer) performVectorSearch(ctx context.Context, prefix, search
 		return nil, fmt.Errorf("vector search error: %v", err)
 	}
 
-	var hybridResults []HybridSearchResult
+	hybridResults := make([]HybridSearchResult, 0, len(results))
 	for _, doc := range results {
-		hybridResults = append(hybridResults, HybridSearchResult{
-			Document:     doc,
-			VectorScore:  float64(doc.Score),
-			LexicalScore: 0.0,
-			HybridScore:  0.0,
-			SearchType:   "vector",
-		})
+		hybridResults = append(hybridResults, vectorSearchResultFromDocument(doc))
 	}
 
 	return hybridResults, nil
+}
+
+// vectorSearchResultFromDocument converts Redis/langchaingo cosine distance into a
+// higher-is-better similarity score. The original distance is kept in metadata.
+func vectorSearchResultFromDocument(doc schema.Document) HybridSearchResult {
+	distance := float64(doc.Score)
+	similarity := vectorDistanceToSimilarity(distance)
+	doc.Metadata = cloneMetadata(doc.Metadata)
+	doc.Metadata[vectorDistanceMetadataKey] = distance
+	doc.Score = float32(similarity)
+	return HybridSearchResult{
+		Document:     doc,
+		VectorScore:  similarity,
+		LexicalScore: 0.0,
+		HybridScore:  0.0,
+		SearchType:   "vector",
+	}
 }
 
 // performLexicalSearch executes lexical/keyword search using Redis FT.SEARCH
@@ -606,12 +632,20 @@ func (llm *LLMContainer) parseFloat(s string) float64 {
 	return 0.0
 }
 
-// combineSearchResults combines vector and lexical search results using hybrid scoring
+// combineSearchResults combines vector and lexical search results using hybrid scoring.
+// Vector distances are converted to similarities and lexical scores are normalized
+// onto a higher-is-better [0, 1] scale before fusion.
 func (llm *LLMContainer) combineSearchResults(vectorResults, lexicalResults []HybridSearchResult, config *HybridSearchConfig) []HybridSearchResult {
-	// Create a map to store combined results by document ID
+	if config == nil {
+		defaultConfig := DefaultHybridSearchConfig()
+		config = &defaultConfig
+	}
+
+	vectorResults = normalizeVectorSearchResults(vectorResults, config.MinVectorScore)
+	lexicalResults = normalizeLexicalSearchResults(lexicalResults, config.MinLexicalScore)
+
 	resultMap := make(map[string]HybridSearchResult)
 
-	// Add vector results
 	for i, result := range vectorResults {
 		docID := llm.getDocumentID(result.Document)
 		if config.UseRRF {
@@ -623,11 +657,9 @@ func (llm *LLMContainer) combineSearchResults(vectorResults, lexicalResults []Hy
 		resultMap[docID] = result
 	}
 
-	// Add or merge lexical results
 	for i, result := range lexicalResults {
 		docID := llm.getDocumentID(result.Document)
 		if existing, exists := resultMap[docID]; exists {
-			// Document found in both searches - merge scores
 			if config.UseRRF {
 				vectorRank := llm.findRank(docID, vectorResults)
 				lexicalRank := i + 1
@@ -639,7 +671,6 @@ func (llm *LLMContainer) combineSearchResults(vectorResults, lexicalResults []Hy
 			existing.SearchType = "hybrid"
 			resultMap[docID] = existing
 		} else {
-			// Document only found in lexical search
 			if config.UseRRF {
 				result.HybridScore = llm.calculateRRF(0, i+1, config.RRFConstant, config.VectorWeight, config.LexicalWeight)
 			} else {
@@ -650,13 +681,120 @@ func (llm *LLMContainer) combineSearchResults(vectorResults, lexicalResults []Hy
 		}
 	}
 
-	// Convert map to slice
-	var finalResults []HybridSearchResult
+	finalResults := make([]HybridSearchResult, 0, len(resultMap))
 	for _, result := range resultMap {
 		finalResults = append(finalResults, result)
 	}
 
 	return finalResults
+}
+
+// normalizeVectorSearchResults converts cosine distance into similarity, filters by
+// MinVectorScore, and sorts remaining hits from strongest to weakest.
+func normalizeVectorSearchResults(results []HybridSearchResult, minScore float32) []HybridSearchResult {
+	normalized := make([]HybridSearchResult, 0, len(results))
+	for _, result := range results {
+		similarity, distance := vectorResultSimilarity(result)
+		if similarity < float64(minScore) {
+			continue
+		}
+		result.Document.Metadata = cloneMetadata(result.Document.Metadata)
+		result.Document.Metadata[vectorDistanceMetadataKey] = distance
+		result.Document.Score = float32(similarity)
+		result.VectorScore = similarity
+		normalized = append(normalized, result)
+	}
+	sort.SliceStable(normalized, func(i, j int) bool {
+		return normalized[i].VectorScore > normalized[j].VectorScore
+	})
+	return normalized
+}
+
+// vectorResultSimilarity returns a higher-is-better similarity and the original distance.
+// Stored vector_distance is preferred so already converted results are not converted twice.
+// Otherwise VectorScore is treated as Redis/langchaingo cosine distance.
+func vectorResultSimilarity(result HybridSearchResult) (similarity float64, distance float64) {
+	if result.Document.Metadata != nil {
+		if raw, ok := metadataFloat(result.Document.Metadata[vectorDistanceMetadataKey]); ok {
+			return vectorDistanceToSimilarity(raw), raw
+		}
+	}
+	distance = result.VectorScore
+	return vectorDistanceToSimilarity(distance), distance
+}
+
+func vectorDistanceToSimilarity(distance float64) float64 {
+	return clamp01(1 - distance)
+}
+
+func clamp01(value float64) float64 {
+	if value < 0 {
+		return 0
+	}
+	if value > 1 {
+		return 1
+	}
+	return value
+}
+
+// normalizeLexicalSearchResults scales lexical scores by the maximum score in the
+// current result set so they share the vector similarity [0, 1] range.
+func normalizeLexicalSearchResults(results []HybridSearchResult, minScore float32) []HybridSearchResult {
+	maxScore := 0.0
+	for _, result := range results {
+		if result.LexicalScore > maxScore {
+			maxScore = result.LexicalScore
+		}
+	}
+
+	normalized := make([]HybridSearchResult, 0, len(results))
+	for _, result := range results {
+		score := 0.0
+		if maxScore > 0 {
+			score = result.LexicalScore / maxScore
+		}
+		score = clamp01(score)
+		if score < float64(minScore) {
+			continue
+		}
+		result.Document.Metadata = cloneMetadata(result.Document.Metadata)
+		result.Document.Score = float32(score)
+		result.LexicalScore = score
+		normalized = append(normalized, result)
+	}
+	sort.SliceStable(normalized, func(i, j int) bool {
+		return normalized[i].LexicalScore > normalized[j].LexicalScore
+	})
+	return normalized
+}
+
+func cloneMetadata(metadata map[string]interface{}) map[string]interface{} {
+	cloned := make(map[string]interface{}, len(metadata)+1)
+	for key, value := range metadata {
+		cloned[key] = value
+	}
+	return cloned
+}
+
+func metadataFloat(value interface{}) (float64, bool) {
+	switch n := value.(type) {
+	case float64:
+		return n, true
+	case float32:
+		return float64(n), true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case string:
+		parsed, err := strconv.ParseFloat(n, 64)
+		if err != nil {
+			return 0, false
+		}
+		return parsed, true
+	default:
+		return 0, false
+	}
 }
 
 // calculateRRF calculates the Reciprocal Rank Fusion score
@@ -769,7 +907,7 @@ func (llm *LLMContainer) SemanticSearch(prefix, searchQuery string, rowCount int
 }
 
 func (llm *LLMContainer) semanticSearch(ctx context.Context, prefix, searchQuery string, rowCount int, ScoreThreshold float32) ([]schema.Document, error) {
-	// Use hybrid search for better accuracy
+	// Use hybrid search for better accuracy. Returned scores are higher-is-better.
 	config := DefaultHybridSearchConfig()
 	config.MaxResults = rowCount * 2 // Get more results for better fusion
 

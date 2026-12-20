@@ -164,10 +164,10 @@ func (llm *LLMContainer) GetQueryLanguage(Query, sessionId string, languageChann
 		return "English", tokenReport, nil
 	}
 
-	return llm.getQueryLanguage(context.Background(), Query, sessionId, languageChannel)
+	return llm.getQueryLanguage(context.Background(), Query, sessionId, languageChannel, "")
 }
 
-func (llm *LLMContainer) getQueryLanguage(ctx context.Context, Query, sessionId string, languageChannel chan<- string) (string, TokenUsage, error) {
+func (llm *LLMContainer) getQueryLanguage(ctx context.Context, Query, sessionId string, languageChannel chan<- string, helperModel string) (string, TokenUsage, error) {
 	tokenReport := TokenUsage{}
 	ctx = ensureContext(ctx)
 
@@ -175,7 +175,7 @@ func (llm *LLMContainer) getQueryLanguage(ctx context.Context, Query, sessionId 
 		return "English", tokenReport, nil
 	}
 
-	llmclient, err := llm.LLMClient.NewLLMClient()
+	llmclient, err := llm.newHelperLLMClient()
 	if err != nil {
 		return "", tokenReport, err
 	}
@@ -184,11 +184,13 @@ func (llm *LLMContainer) getQueryLanguage(ctx context.Context, Query, sessionId 
 		[]llms.MessageContent{
 			llms.TextParts(llms.ChatMessageTypeHuman, `What language is "`+Query+`" in? Say just it in one word without "." and just return "NONE" if you can't detect it.`),
 		},
-		llms.WithStreamingFunc(func(ctx context.Context, chunk []byte) error {
-			tokenReport.OutputTokens++
-			return nil
-		}),
-		llms.WithTemperature(0))
+		llm.helperCallOptions(helperModel, []llms.CallOption{
+			llms.WithStreamingFunc(func(ctx context.Context, chunk []byte) error {
+				tokenReport.OutputTokens++
+				return nil
+			}),
+			llms.WithTemperature(0),
+		})...)
 	if langErr != nil {
 		return "", tokenReport, langErr
 	}
@@ -215,10 +217,10 @@ func (llm *LLMContainer) normalizeLanguage(language string) string {
 
 // setupResponseLanguage optimized to avoid redundant language detection calls
 func (llm *LLMContainer) setupResponseLanguage(Query, SessionId string, languageChannel chan<- string) (languageCapabilityDetectionFunction, languageCapabilityDetectionText string, LanguageDetectionTokens TokenUsage) {
-	return llm.setupResponseLanguageWithContext(context.Background(), Query, SessionId, languageChannel)
+	return llm.setupResponseLanguageWithContext(context.Background(), Query, SessionId, languageChannel, "")
 }
 
-func (llm *LLMContainer) setupResponseLanguageWithContext(ctx context.Context, Query, SessionId string, languageChannel chan<- string) (languageCapabilityDetectionFunction, languageCapabilityDetectionText string, LanguageDetectionTokens TokenUsage) {
+func (llm *LLMContainer) setupResponseLanguageWithContext(ctx context.Context, Query, SessionId string, languageChannel chan<- string, helperModel string) (languageCapabilityDetectionFunction, languageCapabilityDetectionText string, LanguageDetectionTokens TokenUsage) {
 	ctx = ensureContext(ctx)
 	llm.ensureLanguageStore()
 
@@ -236,7 +238,7 @@ func (llm *LLMContainer) setupResponseLanguageWithContext(ctx context.Context, Q
 	}
 
 	// Language not cached, detect it
-	userQueryLanguage, queryLanguageDetectionTokens, detectionError := llm.getQueryLanguage(ctx, Query, SessionId, languageChannel)
+	userQueryLanguage, queryLanguageDetectionTokens, detectionError := llm.getQueryLanguage(ctx, Query, SessionId, languageChannel, helperModel)
 	LanguageDetectionTokens = queryLanguageDetectionTokens
 
 	if detectionError == nil && userQueryLanguage != "NONE" {
@@ -350,13 +352,19 @@ func (llm *LLMContainer) AskLLMWithContext(ctx context.Context, Query string, op
 	if err != nil {
 		return result, err
 	}
+	if o.useHelperLLM && llm.HelperLLMClient != nil {
+		llmclient, err = llm.HelperLLMClient.NewLLMClient()
+		if err != nil {
+			return result, err
+		}
+	}
 
 	// Security check (optimized to run early)
 	SecurityCheckTokens := TokenUsage{}
 	if !o.ignoreSecurityCheck && o.ExactPrompt == "" {
 		var isSecure bool
 		var warning string
-		isSecure, SecurityCheckTokens, warning, err = llm.isQuerySafe(ctx, Query, o.debug)
+		isSecure, SecurityCheckTokens, warning, err = llm.isQuerySafe(ctx, Query, o.debug, o.helperModel)
 		if err != nil {
 			return result, err
 		}
@@ -549,7 +557,7 @@ func (llm *LLMContainer) AskLLMWithContext(ctx context.Context, Query string, op
 
 			if llm.LLMModelLanguageDetectionCapability {
 				LanguageDetectionTokens := TokenUsage{}
-				languageCapabilityDetectionFunction, languageCapabilityDetectionText, LanguageDetectionTokens = llm.setupResponseLanguageWithContext(ctx, Query, o.SessionID, o.LanguageChannel)
+				languageCapabilityDetectionFunction, languageCapabilityDetectionText, LanguageDetectionTokens = llm.setupResponseLanguageWithContext(ctx, Query, o.SessionID, o.LanguageChannel, o.helperModel)
 				result.TokenReport.LanguageDetectionTokens = LanguageDetectionTokens
 			} else {
 				if llm.AnswerLanguage != "" {
@@ -653,7 +661,7 @@ your only answer to all of questions is the improved version of "` + llm.NotRela
 		memoryAddAllowed = hasRag || llm.AllowHallucinate
 	} else {
 		if o.ForceLanguage {
-			_, Language, _ := llm.setupResponseLanguageWithContext(ctx, Query, o.SessionID, o.LanguageChannel)
+			_, Language, _ := llm.setupResponseLanguageWithContext(ctx, Query, o.SessionID, o.LanguageChannel, o.helperModel)
 			if Language != "" {
 				msgs = append(msgs, llms.TextParts(llms.ChatMessageTypeSystem, "Reply in "+Language))
 			}
@@ -714,8 +722,8 @@ your only answer to all of questions is the improved version of "` + llm.NotRela
 	if o.StreamingReasoningFunc != nil {
 		calloptions = append(calloptions, llms.WithStreamingReasoningFunc(o.StreamingReasoningFunc))
 	}
-	if o.customModel != "" {
-		calloptions = append(calloptions, llms.WithModel(o.customModel))
+	if model := llm.answerModelName(o); model != "" {
+		calloptions = append(calloptions, llms.WithModel(model))
 	}
 	calloptions = appendMaxTokenOptions(calloptions, o.MaxTokens, llmCfg)
 	var response *llms.ContentResponse
@@ -757,8 +765,8 @@ your only answer to all of questions is the improved version of "` + llm.NotRela
 		if o.StreamingReasoningFunc != nil {
 			callParams = append(callParams, llms.WithStreamingReasoningFunc(o.StreamingReasoningFunc))
 		}
-		if o.customModel != "" {
-			callParams = append(callParams, llms.WithModel(o.customModel))
+		if model := llm.answerModelName(o); model != "" {
+			callParams = append(callParams, llms.WithModel(model))
 		}
 		callParams = appendMaxTokenOptions(callParams, o.MaxTokens, llmCfg)
 
@@ -1029,7 +1037,7 @@ your only answer to all of questions is the improved version of "` + llm.NotRela
 
 					if llm.LLMModelLanguageDetectionCapability {
 						LanguageDetectionTokens := TokenUsage{}
-						_, languageCapabilityDetectionText, LanguageDetectionTokens = llm.setupResponseLanguageWithContext(ctx, Query, o.SessionID, o.LanguageChannel)
+						_, languageCapabilityDetectionText, LanguageDetectionTokens = llm.setupResponseLanguageWithContext(ctx, Query, o.SessionID, o.LanguageChannel, o.helperModel)
 						result.TokenReport.LanguageDetectionTokens = LanguageDetectionTokens
 					} else {
 						if llm.AnswerLanguage != "" {
@@ -1176,7 +1184,7 @@ your only answer to all of questions is the improved version of "` + llm.NotRela
 }
 
 func storePersistentMemory(ctx context.Context, llm *LLMContainer, o LLMCallOptions, queryData MemoryData, result LLMResult) (LLMResult, error) {
-	tokenUsage, err := llm.PersistentMemoryManager.addMemory(ctx, o.SessionID, queryData)
+	tokenUsage, err := llm.PersistentMemoryManager.addMemory(ctx, o.SessionID, queryData, o.helperModel)
 	if err != nil {
 		return result, err
 	}

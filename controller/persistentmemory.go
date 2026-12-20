@@ -68,10 +68,10 @@ func (llm *LLMContainer) initPersistentMemoryManager() {
 // Returns:
 //   - error: An error if the embedding process fails.
 func (pm *PersistentMemory) AddMemory(sessionID string, query MemoryData) (TokenUsage, error) {
-	return pm.addMemory(context.Background(), sessionID, query)
+	return pm.addMemory(context.Background(), sessionID, query, "")
 }
 
-func (pm *PersistentMemory) addMemory(ctx context.Context, sessionID string, query MemoryData) (TokenUsage, error) {
+func (pm *PersistentMemory) addMemory(ctx context.Context, sessionID string, query MemoryData, helperModel string) (TokenUsage, error) {
 	tokenUsage := TokenUsage{}
 	ctx = ensureContext(ctx)
 	if pm.redisClient == nil {
@@ -118,18 +118,14 @@ func (pm *PersistentMemory) addMemory(ctx context.Context, sessionID string, que
 			}
 			PrevConversation += fmt.Sprintf("User: %v\nAssistant: %v\n\n", question.Question, question.Answer)
 		}
-		resp, err := pm.lLMContainer.AskLLMWithContext(ctx, "", pm.lLMContainer.WithExactPrompt("You are a helpful assistant that summarizes conversations as short as possible with details for future use of LLM memory.\n"+PrevConversation), pm.lLMContainer.WithAllowHallucinate(true), pm.lLMContainer.WithStreamingFunc(func(ctx context.Context, chunk []byte) error {
+		summary, summaryErr := pm.lLMContainer.summarizeConversation(ctx, PrevConversation, helperModel, func(ctx context.Context, chunk []byte) error {
 			tokenUsage.OutputTokens++
 			return nil
-		}))
-		if err != nil {
-			return tokenUsage, err
+		})
+		if summaryErr != nil {
+			return tokenUsage, summaryErr
 		}
-		choice, choiceErr := firstChoice(resp.Response)
-		if choiceErr != nil {
-			return tokenUsage, choiceErr
-		}
-		curUserMemory.Summary = choice.Content
+		curUserMemory.Summary = summary
 	}
 
 	curUserMemoryBytes, err := json.Marshal(curUserMemory)

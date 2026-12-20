@@ -165,6 +165,8 @@ type LLMCallOptions struct {
 	debug                    bool
 	maxWords                 int
 	customModel              string
+	helperModel              string
+	useHelperLLM             bool
 	asyncMemorySummarization bool
 	maxToolCallIteration     int
 }
@@ -224,6 +226,8 @@ const (
 //   - Embedder: The embedding client responsible for processing and storing text embeddings.
 //   - EmbeddingConfig: Configuration settings for text chunking operations.
 //   - LLMClient: The LLM client that provides access to the AI model for generating responses.
+//   - HelperLLMClient: Optional LLM client used only for internal helper tasks such as security checks, language detection, and memory summarization. When unset, helper tasks use LLMClient.
+//   - HelperModel: Optional model name override for helper tasks. When empty, helper tasks use the helper client's configured model.
 //   - MemoryManager: A memory management component that stores session-related data.
 //   - LLMModelLanguageDetectionCapability: A boolean indicating if the model supports automatic language detection.
 //   - AnswerLanguage: The preferred language for responses from the model.
@@ -239,28 +243,30 @@ const (
 //   - Character: A personality trait or characteristic assigned to the AI assistant (e.g., formal, friendly).
 //   - Transcriber: Component responsible for converting speech or text inputs into usable data.
 type LLMContainer struct {
-	Embedder                            EmbeddingClient   // Embedding client to handle text processing
-	EmbeddingConfig                     EmbeddingConfig   // Configuration for text chunking
-	LLMClient                           LLMClient         // AI model client for generating responses
-	VisionClient                        LLMClient         // AI model client for image vision responses
-	MemoryManager                       *MemoryManager    // Session-based memory management
-	LLMModelLanguageDetectionCapability bool                 // Language detection capability flag
+	Embedder                            EmbeddingClient       // Embedding client to handle text processing
+	EmbeddingConfig                     EmbeddingConfig       // Configuration for text chunking
+	LLMClient                           LLMClient             // AI model client for generating responses
+	VisionClient                        LLMClient             // AI model client for image vision responses
+	MemoryManager                       *MemoryManager        // Session-based memory management
+	LLMModelLanguageDetectionCapability bool                  // Language detection capability flag
 	userLanguage                        *sessionLanguageStore // User session language
-	AnswerLanguage                      string            // Default answer language - will be ignored if  LLMModelLanguageDetectionCapability = true
-	RedisClient                         RedisClient       // Redis client for caching and retrieval
-	SearchAlgorithm                     int               // Semantic search algorithm Cosine Similarity or The k-nearest neighbors
-	Temperature                         float64           // Controls randomness of model output
-	TopP                                float64           // Probability threshold for response diversity
-	ScoreThreshold                      float32           // Threshold for RAG-based responses
-	RagRowCount                         int               // Number of RAG rows to retrieve for context
-	AllowHallucinate                    bool              // Enables/disables AI-generated responses when data is
-	FallbackLanguage                    string            // Default language fallback
-	NoRagErrorMessage                   string            // Message shown when RAG results are empty
-	NotRelatedAnswer                    string            // Predefined response for unrelated queries
-	Character                           string            // AI assistant's character/personality settings
-	Transcriber                         Transcriber       // Responsible for processing and transcribing content
-	PersistentMemoryManager             PersistentMemory  // Advanced Memory manager controller
-	ShowWarnings                        bool              // Mute warnings
+	AnswerLanguage                      string                // Default answer language - will be ignored if  LLMModelLanguageDetectionCapability = true
+	RedisClient                         RedisClient           // Redis client for caching and retrieval
+	SearchAlgorithm                     int                   // Semantic search algorithm Cosine Similarity or The k-nearest neighbors
+	Temperature                         float64               // Controls randomness of model output
+	TopP                                float64               // Probability threshold for response diversity
+	ScoreThreshold                      float32               // Threshold for RAG-based responses
+	RagRowCount                         int                   // Number of RAG rows to retrieve for context
+	AllowHallucinate                    bool                  // Enables/disables AI-generated responses when data is
+	FallbackLanguage                    string                // Default language fallback
+	NoRagErrorMessage                   string                // Message shown when RAG results are empty
+	NotRelatedAnswer                    string                // Predefined response for unrelated queries
+	Character                           string                // AI assistant's character/personality settings
+	Transcriber                         Transcriber           // Responsible for processing and transcribing content
+	PersistentMemoryManager             PersistentMemory      // Advanced Memory manager controller
+	ShowWarnings                        bool                  // Mute warnings
+	HelperLLMClient                     LLMClient             // Optional AI model client for internal helper tasks
+	HelperModel                         string                // Optional model name override for internal helper tasks
 	// Cached regex patterns for performance optimization
 	htmlRegex     *regexp.Regexp
 	spacesRegex   *regexp.Regexp
