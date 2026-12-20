@@ -278,6 +278,11 @@ func main() {
 - Enhance the chatbot integration by supporting additional LLM models.
 - Dockerized version with Reset Service and Websocket web server.
 
+### 📢 Recent Updates in v1.2.16
+* **OpenAI-compatible embedding init** - `InitEmbedding()` now passes the configured API base URL and embedding model, so providers such as DeepInfra use the configured host and embedding model
+* **DeepInfra example** - Added `examples/22.DeepInfra` showing chat and embeddings against the DeepInfra OpenAI-compatible API
+* **Backward Compatibility** - Existing OpenAI and Ollama callers keep the same public APIs; empty `Apiurl` still falls back to the default OpenAI host
+
 ### 📢 Recent Updates in v1.2.14
 * **Smart Tool Calling Optimization** - 🚀 Revolutionary tool calling system that bypasses vector search when tools are available, reducing unnecessary computation and token usage
 * **Intelligent Fallback System** - 🔄 Automatic fallback to RAG/vector search when no tools can handle the query, ensuring queries are always answered
