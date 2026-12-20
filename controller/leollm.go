@@ -34,10 +34,12 @@ import (
 //   - Apiurl: The API endpoint URL of the LLM service for sending requests.
 //   - AiModel: The specific AI model to be used for embedding or inference operations.
 //   - APIToken: Authentication token required to access the API (e.g., for OpenAI services).
+//   - EmbeddingDimension: Optional OpenAI-compatible embedding vector size. Zero means use the provider default.
 type LLMConfig struct {
-	Apiurl   string // API endpoint for the LLM service
-	AiModel  string // Name of the AI model to be used
-	APIToken string // API key required for authorization (e.g., for OpenAI or OVHCloud)
+	Apiurl             string // API endpoint for the LLM service
+	AiModel            string // Name of the AI model to be used
+	APIToken           string // API key required for authorization (e.g., for OpenAI or OVHCloud)
+	EmbeddingDimension int    // Optional embedding vector size; 0 uses the provider default
 }
 
 // LLMResult represents the result of an LLM query, including the generated response, retrieved documents, and logged actions.

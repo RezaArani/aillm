@@ -67,6 +67,22 @@ REDIS_PASSWORD=your_redis_password
 TIKA_URL=http://localhost:9998/tika //not mandatory for text, html or multimodal model usage and should be used just for PDF,MS-Word, MS-Excel & ...
 ```
 
+### Embedding dimension
+OpenAI-compatible embedding providers can request a custom vector size through `LLMConfig.EmbeddingDimension`. Leave the field unset or `0` to keep the provider/model default. When a value is set, embedding requests include `"dimensions": <n>`. Chat/completions are unchanged.
+
+```go
+embeddingClient := &aillm.OpenAIController{
+	Config: aillm.LLMConfig{
+		Apiurl:             "https://api.openai.com/v1",
+		AiModel:            "text-embedding-3-small",
+		APIToken:           "your-openai-api-token",
+		EmbeddingDimension: 256, // optional; 0 uses the model default
+	},
+}
+```
+
+If you change the embedding dimension, rebuild the Redis/vector indexes. Existing stored vectors keep the previous size and will not match newly generated embeddings.
+
   
 
 ## **Usage**
@@ -278,6 +294,11 @@ func main() {
 - Implement **parallelism** to optimize processing efficiency.
 - Enhance the chatbot integration by supporting additional LLM models.
 - Dockerized version with Reset Service and Websocket web server.
+
+### 📢 Recent Updates in v1.2.18
+* **Optional embedding dimension** - `LLMConfig.EmbeddingDimension` lets OpenAI-compatible providers request a custom vector size through the `dimensions` parameter
+* **Provider default preserved** - A zero or unset value omits `dimensions` and keeps the model default
+* **Index rebuild note** - Changing the embedding dimension requires rebuilding Redis/vector indexes
 
 ### 📢 Recent Updates in v1.2.17
 * **Redis ACL username** - Optional `RedisClient.Username` and `REDIS_USERNAME` support for Redis connections

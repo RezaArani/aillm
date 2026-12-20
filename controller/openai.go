@@ -32,6 +32,22 @@ type OpenAIController struct {
 	LLMController *openai.LLM
 }
 
+// openaiClientOptions builds the OpenAI client options from LLMConfig.
+// EmbeddingDimension is applied only when it is greater than zero so chat
+// requests stay unchanged and embeddings keep the provider default otherwise.
+func openaiClientOptions(cfg LLMConfig) []openai.Option {
+	opts := []openai.Option{
+		openai.WithToken(cfg.APIToken),
+		openai.WithBaseURL(cfg.Apiurl),
+		openai.WithModel(cfg.AiModel),
+		openai.WithEmbeddingModel(cfg.AiModel),
+	}
+	if cfg.EmbeddingDimension > 0 {
+		opts = append(opts, openai.WithEmbeddingDimensions(cfg.EmbeddingDimension))
+	}
+	return opts
+}
+
 // NewEmbedder initializes and returns an OpenAI embedding model instance.
 //
 // This function implements the EmbeddingClient interface to create and return an embedding model
@@ -47,15 +63,15 @@ func (oc *OpenAIController) NewEmbedder() (embeddings.Embedder, error) {
 // NewLLMClient initializes and returns a new instance of the OpenAI LLM client.
 //
 // This function sets up the OpenAI model based on the provided API token, API base URL,
-// and the selected AI model from the configuration.
+// and the selected AI model from the configuration. When EmbeddingDimension is set,
+// OpenAI-compatible embedding requests include that vector size.
 //
 // Returns:
 //   - llms.Model: The initialized LLM model instance.
 //   - error: An error if the initialization fails.
 func (oc *OpenAIController) NewLLMClient() (llms.Model, error) {
 	var err error
-	oc.LLMController, err = openai.New(openai.WithToken(oc.Config.APIToken), openai.WithBaseURL(oc.Config.Apiurl), openai.WithModel(oc.Config.AiModel), openai.WithEmbeddingModel(oc.Config.AiModel))
-	//  openai.New(openai.WithToken(oc.Config.APIToken), openai.WithBaseURL(oc.Config.Apiurl), openai.WithModel(oc.Config.AiModel))
+	oc.LLMController, err = openai.New(openaiClientOptions(oc.Config)...)
 	return oc.LLMController, err
 }
 

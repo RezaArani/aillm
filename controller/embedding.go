@@ -82,12 +82,7 @@ func (llm *LLMContainer) InitEmbedding() error {
 		// Initialize embedding for OpenAI provider
 
 	case *OpenAIController:
-		openaiLLM, err := openai.New(
-			openai.WithToken(llm.Embedder.(*OpenAIController).Config.APIToken),
-			openai.WithBaseURL(llm.Embedder.(*OpenAIController).Config.Apiurl),
-			openai.WithModel(llm.Embedder.(*OpenAIController).Config.AiModel),
-			openai.WithEmbeddingModel(llm.Embedder.(*OpenAIController).Config.AiModel),
-		)
+		openaiLLM, err := openai.New(openaiClientOptions(llm.Embedder.(*OpenAIController).Config)...)
 		if err != nil {
 			return err
 		}
