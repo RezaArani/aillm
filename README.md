@@ -62,6 +62,7 @@ Configure environment variables in `.env` file:
 ```env
 APITOKEN=your-openai-api-token //not mandatory for Ollama
 REDIS_HOST=localhost:6379
+REDIS_USERNAME=your_redis_username //optional, for Redis ACL
 REDIS_PASSWORD=your_redis_password
 TIKA_URL=http://localhost:9998/tika //not mandatory for text, html or multimodal model usage and should be used just for PDF,MS-Word, MS-Excel & ...
 ```
@@ -277,6 +278,10 @@ func main() {
 - Implement **parallelism** to optimize processing efficiency.
 - Enhance the chatbot integration by supporting additional LLM models.
 - Dockerized version with Reset Service and Websocket web server.
+
+### 📢 Recent Updates in v1.2.17
+* **Redis ACL username** - Optional `RedisClient.Username` and `REDIS_USERNAME` support for Redis connections
+* **Password-only compatibility** - Existing host/password Redis setups keep the previous `redis://:password@host` connection format
 
 ### 📢 Recent Updates in v1.2.16
 * **OpenAI-compatible embedding init** - `InitEmbedding()` now passes the configured API base URL and embedding model, so providers such as DeepInfra use the configured host and embedding model

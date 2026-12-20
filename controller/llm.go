@@ -77,6 +77,9 @@ func (llm *LLMContainer) Init() error {
 			llm.RedisClient.Host = os.Getenv("REDIS_HOST")
 			llm.RedisClient.Password = os.Getenv("REDIS_PASSWORD")
 		}
+		if llm.RedisClient.Username == "" {
+			llm.RedisClient.Username = os.Getenv("REDIS_USERNAME")
+		}
 		// Check if Redis host is configured, return an error if missing
 
 		if llm.RedisClient.Host == "" {
@@ -86,6 +89,7 @@ func (llm *LLMContainer) Init() error {
 		// Establish a connection to the Redis server
 		llm.RedisClient.redisClient = redis.NewClient(&redis.Options{
 			Addr:        llm.RedisClient.Host,
+			Username:    llm.RedisClient.Username,
 			Password:    llm.RedisClient.Password,
 			DB:          0,
 			DialTimeout: 5 * time.Second,

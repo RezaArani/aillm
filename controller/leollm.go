@@ -187,10 +187,12 @@ type EmbeddingConfig struct {
 //
 // Fields:
 //   - Host: The address of the Redis server (e.g., "localhost:6379").
+//   - Username: Optional Redis ACL username.
 //   - Password: The password for connecting to the Redis server (if authentication is required).
 //   - redisClient: The Redis client instance used for executing operations.
 type RedisClient struct {
 	Host        string        // Redis server address
+	Username    string        // Redis ACL username (if applicable)
 	Password    string        // Redis authentication password (if applicable)
 	redisClient *redis.Client // Redis client instance for operations
 }
@@ -259,7 +261,7 @@ type LLMContainer struct {
 	regexInit     bool
 }
 
-// getRedisHost constructs the Redis connection URL based on the stored Redis host and password.
+// getRedisHost constructs the Redis connection URL based on the stored Redis host, optional username, and password.
 //
 // This function checks if the Redis host is set, and if so, it constructs a connection string
 // with or without authentication credentials.
@@ -282,7 +284,9 @@ func (llm *LLMContainer) getRedisHost() (string, error) {
 
 		// If password is provided, include it in the connection string
 
-		if llm.RedisClient.Password != "" {
+		if llm.RedisClient.Username != "" && llm.RedisClient.Password != "" {
+			host = "redis://" + llm.RedisClient.Username + ":" + llm.RedisClient.Password + "@" + llm.RedisClient.Host
+		} else if llm.RedisClient.Password != "" {
 			host = "redis://:" + llm.RedisClient.Password + "@" + llm.RedisClient.Host
 		}
 	}
