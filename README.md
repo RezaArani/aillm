@@ -98,7 +98,47 @@ Official LangChainGo may skip malformed SSE JSON and may return accumulated cont
 
 Not every OpenAI-compatible provider implements every OpenAI parameter. When `WithMaxTokens` is used, official OpenAI hosts receive `max_completion_tokens` and other hosts default to `max_tokens`. Set `LLMConfig.MaxTokensField` to `max_tokens` or `max_completion_tokens` when a provider needs an explicit field.
 
-  
+### Helper model for internal tasks
+`LLMContainer` can use a separate model for internal helper tasks: security checks, language detection, and persistent-memory summarization. The user-facing answer still uses `LLMClient`, unless the caller sets `WithCustomModel`.
+
+If `HelperLLMClient` and `HelperModel` are unset, helper tasks keep using the main `LLMClient` and its configured model. That preserves existing behavior.
+
+```go
+answerClient := &aillm.OpenAIController{
+	Config: aillm.LLMConfig{
+		Apiurl:   "https://api.deepinfra.com/v1/openai",
+		AiModel:  "deepseek-ai/DeepSeek-R1",
+		APIToken: "your-deepinfra-api-token",
+	},
+}
+helperClient := &aillm.OpenAIController{
+	Config: aillm.LLMConfig{
+		Apiurl:   "https://api.deepinfra.com/v1/openai",
+		AiModel:  "meta-llama/Meta-Llama-3.1-8B-Instruct",
+		APIToken: "your-deepinfra-api-token",
+	},
+}
+embeddingClient := &aillm.OpenAIController{
+	Config: aillm.LLMConfig{
+		Apiurl:   "https://api.deepinfra.com/v1/openai",
+		AiModel:  "Qwen/Qwen3-Embedding-8B",
+		APIToken: "your-deepinfra-api-token",
+	},
+}
+
+llm := aillm.LLMContainer{
+	LLMClient:       answerClient,
+	HelperLLMClient: helperClient, // optional dedicated helper client
+	HelperModel:     "meta-llama/Meta-Llama-3.1-8B-Instruct", // optional model-name override
+	Embedder:        embeddingClient,
+}
+```
+
+`HelperModel` can also be set without a second client. In that case helper tasks reuse `LLMClient` and send the helper model name on those requests. This works with OpenAI-compatible providers, including DeepInfra, so a smaller non-reasoning chat model can handle helper tasks while the answer model remains a larger reasoning model.
+
+`WithCustomModel` continues to override the answer call only. Use `WithHelperModel` when a single `AskLLM` call needs a different helper model. If a helper-model call fails, AILLM returns that error and does not fall back to the answer model.
+
+
 
 ## **Usage**
 
@@ -335,6 +375,10 @@ Real-provider checks are opt-in and must use environment variables such as `APIT
 - Implement **parallelism** to optimize processing efficiency.
 - Enhance the chatbot integration by supporting additional LLM models.
 - Dockerized version with Reset Service and Websocket web server.
+
+### 📢 Recent Updates in v1.3.2
+* **Helper model** - `HelperLLMClient`, `HelperModel`, and `WithHelperModel` let security checks, language detection, and memory summarization run on a smaller model while answers keep using the main or custom answer model
+* **Default preserved** - If no helper model is configured, helper tasks still use the main `LLMClient`
 
 ### 📢 Recent Updates in v1.3.0-rc.1
 * **Official LangChainGo** - Migrated from the custom `github.com/RezaArani/langchaingo` fork to `github.com/tmc/langchaingo` v0.1.18

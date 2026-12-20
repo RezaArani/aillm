@@ -434,6 +434,16 @@ func (llm *LLMContainer) WithCustomModel(customModel string) LLMCallOption {
 	}
 }
 
+// WithHelperModel specifies the model used for internal helper tasks on a single AskLLM call.
+// Helper tasks are security checks, language detection, and persistent-memory summarization.
+// This option does not change the user-facing answer model. WithCustomModel continues to
+// affect the answer call only.
+func (llm *LLMContainer) WithHelperModel(helperModel string) LLMCallOption {
+	return func(o *LLMCallOptions) {
+		o.helperModel = helperModel
+	}
+}
+
 // WithAsyncMemorySummarization specifies the async memory summarization.
 //
 // Parameters:
