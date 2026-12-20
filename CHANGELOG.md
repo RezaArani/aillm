@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.3.1 - 2026-12-20
+
+### Fixed
+- Hybrid and semantic search now convert Redis cosine distance to similarity and normalize lexical scores onto a higher-is-better `[0, 1]` scale before ranking.
+
 ## v1.3.0-rc.1 - 2026-12-20
 
 ### Migration
