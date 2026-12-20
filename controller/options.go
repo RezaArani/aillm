@@ -29,6 +29,15 @@ func (llm *LLMContainer) WithStreamingFunc(streamingFunc func(ctx context.Contex
 	}
 }
 
+// WithStreamingReasoningFunc specifies an optional callback for reasoning tokens.
+// Reasoning content is not mixed into the normal streaming callback and is not
+// exposed unless this option is set.
+func (llm *LLMContainer) WithStreamingReasoningFunc(streamingReasoningFunc func(ctx context.Context, reasoningChunk, chunk []byte) error) LLMCallOption {
+	return func(o *LLMCallOptions) {
+		o.StreamingReasoningFunc = streamingReasoningFunc
+	}
+}
+
 // WithActionCallFunc specifies a callback function to log custom actions during LLM query processing.
 //
 // Parameters:

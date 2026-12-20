@@ -30,7 +30,7 @@ Sets a channel to receive tool call step information during LLM iterations.
 
 1. **Iteration Loop**: When the LLM makes tool calls, it iterates until either:
    - The LLM returns a response with no tool calls (final answer)
-   - Maximum iterations reached (default: 10)
+   - Maximum iterations reached (default: 10). If the model is still requesting tools after the last allowed iteration, `AskLLM` returns an error instead of looping.
 
 2. **Channel Broadcasting**: After each tool is executed, a `ToolCallStep` is sent to the channel (if configured) containing:
    - Current iteration number

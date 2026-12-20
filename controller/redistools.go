@@ -86,7 +86,7 @@ func createIndex(ctx context.Context, rdb *redis.Client, prefix string) error {
 			"$.Contents.*.Keys[*]", "AS", "Keys", "TAG",
 		).Err()
 
-		if err != nil {
+		if err != nil && !isIndexAlreadyExists(err) {
 			return fmt.Errorf("error creating index: %v", err)
 		}
 	}

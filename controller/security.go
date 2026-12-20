@@ -8,17 +8,22 @@ import (
 )
 
 func (llm *LLMContainer) IsQuerySafe(Query string, debug bool) (bool, TokenUsage, string, error) {
+	return llm.isQuerySafe(context.Background(), Query, debug)
+}
+
+func (llm *LLMContainer) isQuerySafe(ctx context.Context, Query string, debug bool) (bool, TokenUsage, string, error) {
+	ctx = ensureContext(ctx)
 	llmclient, err := llm.LLMClient.NewLLMClient()
 	warning := ""
 	tokenReport := TokenUsage{}
 	if err != nil {
-		return true, tokenReport, warning, err
+		return false, tokenReport, warning, err
 	}
 	prompt := standAloneSecurityCheckPrompt
 	if debug {
 		prompt = standAloneSecurityCheckPromptForDebugging
 	}
-	securityResponse, securityErr := llmclient.GenerateContent(context.TODO(),
+	securityResponse, securityErr := llmclient.GenerateContent(ctx,
 		[]llms.MessageContent{
 
 			llms.TextParts(llms.ChatMessageTypeHuman,
@@ -31,12 +36,17 @@ func (llm *LLMContainer) IsQuerySafe(Query string, debug bool) (bool, TokenUsage
 		}),
 		llms.WithTemperature(0.01))
 	if securityErr != nil {
-		return true, tokenReport, warning, securityErr
+		return false, tokenReport, warning, securityErr
 	}
 
-	isSecure := strings.HasPrefix(securityResponse.Choices[0].Content, "1")
+	choice, choiceErr := firstChoice(securityResponse)
+	if choiceErr != nil {
+		return false, tokenReport, warning, choiceErr
+	}
+
+	isSecure := strings.HasPrefix(choice.Content, "1")
 	if !isSecure && debug {
-		warning = securityResponse.Choices[0].Content
+		warning = choice.Content
 	}
 	return isSecure, tokenReport, warning, nil
 }

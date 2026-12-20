@@ -1,0 +1,22 @@
+services:
+  redis:
+    image: redis/redis-stack-server:7.4.0-v3
+    container_name: aillm-redis-integration
+    ports:
+      - "16379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "PING"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  redis-password:
+    image: redis/redis-stack-server:7.4.0-v3
+    container_name: aillm-redis-pass
+    ports:
+      - "16380:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "PING"]
+      interval: 2s
+      timeout: 3s
+      retries: 20

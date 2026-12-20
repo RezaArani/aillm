@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -67,7 +68,15 @@ func (llm *LLMContainer) initPersistentMemoryManager() {
 // Returns:
 //   - error: An error if the embedding process fails.
 func (pm *PersistentMemory) AddMemory(sessionID string, query MemoryData) (TokenUsage, error) {
+	return pm.addMemory(context.Background(), sessionID, query)
+}
+
+func (pm *PersistentMemory) addMemory(ctx context.Context, sessionID string, query MemoryData) (TokenUsage, error) {
 	tokenUsage := TokenUsage{}
+	ctx = ensureContext(ctx)
+	if pm.redisClient == nil {
+		return tokenUsage, errors.New("redis client is not initialized")
+	}
 	embeddingPrefix := pm.MemoryPrefix + ":" + sessionID + ":aillm_vector_idx"
 
 	promotPart := fmt.Sprintf("\nUser: %v\nAssistant: %v\n\n", query.Question, query.Answer)
@@ -75,19 +84,21 @@ func (pm *PersistentMemory) AddMemory(sessionID string, query MemoryData) (Token
 		Title: promotPart,
 	}
 
-	keys, _, _, _, err := pm.lLMContainer.embedText("Memory", "aillm", embeddingPrefix, "", promotPart, "", memoryembeddingContent, true, true, false)
+	keys, _, _, _, err := pm.lLMContainer.embedTextWithContext(ctx, "Memory", "aillm", embeddingPrefix, "", promotPart, "", memoryembeddingContent, true, true, false)
 	//
 	//Updating redis TTL
 
 	for _, key := range keys {
-		pm.redisClient.Expire(context.TODO(), key, pm.MemoryTTL)
+		if expireErr := pm.redisClient.Expire(ctx, key, pm.MemoryTTL).Err(); expireErr != nil {
+			return tokenUsage, expireErr
+		}
 	}
 	if err != nil {
 		return tokenUsage, err
 	}
 	query.Keys = keys
 	// fetch previous memory from Redis
-	curUserMemoryStr := pm.redisClient.Get(context.TODO(), "rawMemory:"+pm.MemoryPrefix+":"+sessionID).Val()
+	curUserMemoryStr := pm.redisClient.Get(ctx, "rawMemory:"+pm.MemoryPrefix+":"+sessionID).Val()
 	curUserMemory := Memory{}
 
 	if curUserMemoryStr != "" {
@@ -102,26 +113,30 @@ func (pm *PersistentMemory) AddMemory(sessionID string, query MemoryData) (Token
 	if len(curUserMemory.Questions) >= 2 {
 		PrevConversation := ""
 		for _, question := range curUserMemory.Questions {
-			if question.Answer[0] == '@' {
+			if strings.HasPrefix(question.Answer, "@") {
 				question.Answer = question.Answer[1:]
 			}
 			PrevConversation += fmt.Sprintf("User: %v\nAssistant: %v\n\n", question.Question, question.Answer)
 		}
-		resp, err := pm.lLMContainer.AskLLM("", pm.lLMContainer.WithExactPrompt("You are a helpful assistant that summarizes conversations as short as possible with details for future use of LLM memory.\n"+PrevConversation), pm.lLMContainer.WithAllowHallucinate(true), pm.lLMContainer.WithStreamingFunc(func(ctx context.Context, chunk []byte) error {
+		resp, err := pm.lLMContainer.AskLLMWithContext(ctx, "", pm.lLMContainer.WithExactPrompt("You are a helpful assistant that summarizes conversations as short as possible with details for future use of LLM memory.\n"+PrevConversation), pm.lLMContainer.WithAllowHallucinate(true), pm.lLMContainer.WithStreamingFunc(func(ctx context.Context, chunk []byte) error {
 			tokenUsage.OutputTokens++
 			return nil
 		}))
 		if err != nil {
 			return tokenUsage, err
 		}
-		curUserMemory.Summary = resp.Response.Choices[0].Content
+		choice, choiceErr := firstChoice(resp.Response)
+		if choiceErr != nil {
+			return tokenUsage, choiceErr
+		}
+		curUserMemory.Summary = choice.Content
 	}
 
 	curUserMemoryBytes, err := json.Marshal(curUserMemory)
 	if err != nil {
 		return tokenUsage, err
 	}
-	err = pm.redisClient.Set(context.TODO(), "rawMemory:"+pm.MemoryPrefix+":"+sessionID, string(curUserMemoryBytes), pm.MemoryTTL).Err()
+	err = pm.redisClient.Set(ctx, "rawMemory:"+pm.MemoryPrefix+":"+sessionID, string(curUserMemoryBytes), pm.MemoryTTL).Err()
 
 	return tokenUsage, err
 }
@@ -139,19 +154,27 @@ func (pm *PersistentMemory) AddMemory(sessionID string, query MemoryData) (Token
 //   - string: generated prompt for memory context.
 //   - error: An error if the memory retrival process fails.
 func (pm *PersistentMemory) GetMemory(sessionID string, query string) (MemoryData, Memory, string, []schema.Document, error) {
+	return pm.getMemory(context.Background(), sessionID, query)
+}
+
+func (pm *PersistentMemory) getMemory(ctx context.Context, sessionID string, query string) (MemoryData, Memory, string, []schema.Document, error) {
 	result := ""
 	curUserMemory := Memory{}
+	ctx = ensureContext(ctx)
 
 	memoryhistory := []schema.Document{}
+	if pm.redisClient == nil {
+		return MemoryData{}, curUserMemory, "", memoryhistory, errors.New("redis client is not initialized")
+	}
 
 	// Get last question from Memory
 
-	_, err := pm.redisClient.Ping(context.TODO()).Result()
+	_, err := pm.redisClient.Ping(ctx).Result()
 	if err != nil {
 		return MemoryData{}, curUserMemory, "", memoryhistory, err
 	}
 
-	redisCmd := pm.redisClient.Get(context.TODO(), "rawMemory:"+pm.MemoryPrefix+":"+sessionID)
+	redisCmd := pm.redisClient.Get(ctx, "rawMemory:"+pm.MemoryPrefix+":"+sessionID)
 	lastQuestion := MemoryData{}
 	if redisCmd.Err() != nil {
 		return lastQuestion, curUserMemory, "", memoryhistory, redisCmd.Err()
@@ -167,7 +190,7 @@ func (pm *PersistentMemory) GetMemory(sessionID string, query string) (MemoryDat
 		if len(curUserMemory.Questions) > 1 {
 			// secondLastQuestion := curUserMemory.Questions[len(curUserMemory.Questions)-2]
 			// result += "User: " + secondLastQuestion.Question + "\nAssistant:" + secondLastQuestion.Answer + "\n"
-			resDocs, searchErr := pm.lLMContainer.CosineSimilarity(embeddingPrefix, query, pm.HistoryItemCount, pm.MemorySearchThreshold)
+			resDocs, searchErr := pm.lLMContainer.cosineSimilarity(ctx, embeddingPrefix, query, pm.HistoryItemCount, pm.MemorySearchThreshold)
 			err = searchErr
 
 			for _, doc := range resDocs {
@@ -191,11 +214,15 @@ func (pm *PersistentMemory) DeleteMemory(sessionID string) error {
 	if sessionID == "" {
 		return nil
 	}
-	if pm.lLMContainer.userLanguage != nil {
-		pm.lLMContainer.userLanguage[sessionID] = ""
+	if pm.lLMContainer != nil {
+		pm.lLMContainer.storeSessionLanguage(sessionID, "")
 	}
 	keyPrefix := "rawMemory:" + pm.MemoryPrefix + ":" + sessionID
-	redisCmd := pm.redisClient.Get(context.TODO(), keyPrefix)
+	if pm.redisClient == nil {
+		return errors.New("redis client is not initialized")
+	}
+	ctx := context.Background()
+	redisCmd := pm.redisClient.Get(ctx, keyPrefix)
 	redisCmdErr := redisCmd.Err()
 	if redisCmdErr != nil {
 		return redisCmdErr
@@ -205,11 +232,11 @@ func (pm *PersistentMemory) DeleteMemory(sessionID string) error {
 	_ = json.Unmarshal([]byte(curUserMemoryStr), &curUserMemory)
 	for _, mem := range curUserMemory.Questions {
 		for _, key := range mem.Keys {
-			pm.redisClient.Del(context.TODO(), key)
+			pm.redisClient.Del(ctx, key)
 		}
 	}
 	var err error
-	rawMemErr := pm.redisClient.Del(context.TODO(), keyPrefix).Err()
+	rawMemErr := pm.redisClient.Del(ctx, keyPrefix).Err()
 	if rawMemErr != nil {
 		err = errors.New(rawMemErr.Error())
 	}

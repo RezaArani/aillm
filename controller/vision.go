@@ -109,9 +109,12 @@ func (llm *LLMContainer) DescribeImage(encodedImage, query string, options ...LL
 	if o.MaxTokens == 0 {
 		o.MaxTokens = 2048
 	}
+	if llm.VisionClient == nil {
+		return ChatCompletionResponse{}, fmt.Errorf("missing vision client")
+	}
 	config := llm.VisionClient.GetConfig()
 	apiKey := config.APIToken
-	url := config.Apiurl + "chat/completions"
+	url := joinAPIURL(config.Apiurl, "chat/completions")
 	response := ChatCompletionResponse{}
 	request := ChatCompletionRequest{
 		Model: config.AiModel,
@@ -161,7 +164,7 @@ func (llm *LLMContainer) DescribeImage(encodedImage, query string, options ...LL
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 
 	// Send request
-	client := &http.Client{}
+	client := &http.Client{Timeout: 60 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return response, fmt.Errorf("error sending request: %v", err)

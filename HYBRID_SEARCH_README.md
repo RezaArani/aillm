@@ -244,6 +244,8 @@ The hybrid search implementation is designed to be extensible. You can:
 - [Redis Search Documentation](https://redis.io/docs/interact/search-and-query/)
 - [LangChain Go Documentation](https://github.com/tmc/langchaingo)
 
+AILLM uses official LangChainGo for Redis vector search. Hybrid lexical search continues to use the existing Redis `FT.SEARCH` indexes and does not rebuild production indexes automatically.
+
 ---
 
-**Note**: This enhancement maintains full backward compatibility with existing code while providing significant improvements in search accuracy and flexibility. 
+**Note**: Hybrid search keeps the existing public search options. Redis index schemas and key formats are unchanged.

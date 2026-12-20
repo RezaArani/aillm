@@ -1,3 +1,7 @@
 examples/temp/
 examples/general/
 examples/readme.md/
+coverage.out
+coverage.html
+*.coverprofile
+*.test

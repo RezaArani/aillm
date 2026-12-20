@@ -287,8 +287,11 @@ func (Ts *Transcriber) getContentsFromTika(tc TranscribeConfig, inputPath string
 	if err != nil {
 		return "", pageCount, err
 	}
+	defer ioReadCloser.Close()
 	buf := new(strings.Builder)
-	io.Copy(buf, ioReadCloser)
+	if _, copyErr := io.Copy(buf, ioReadCloser); copyErr != nil {
+		return "", pageCount, copyErr
+	}
 	result := buf.String()
 	result = Ts.cleanupText(result, false)
 	return result, pageCount, nil
@@ -486,9 +489,9 @@ func (Ts Transcriber) extractTextContent(fileBytes []byte) string {
 //   - string: The detected MIME type of the file.
 //   - error: An error if the download or MIME detection fails.
 func (Ts Transcriber) downloadRemoteFileWithMimeType(urlToGet string) ([]byte, string, error) {
-	client := &http.Client{}
+	client := &http.Client{Timeout: 60 * time.Second}
 	mimeType := ""
-	req, err := http.NewRequest("GET", urlToGet, nil)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, urlToGet, nil)
 	if err != nil {
 		return nil, mimeType, err
 	}
@@ -503,12 +506,13 @@ func (Ts Transcriber) downloadRemoteFileWithMimeType(urlToGet string) ([]byte, s
 	mimeType = resp.Header.Get("Content-Type")
 	defer resp.Body.Close()
 
-	if resp.StatusCode == 200 {
-		body, _ := io.ReadAll(resp.Body)
-		return body, mimeType, nil
-	} else {
-		body, _ := io.ReadAll(resp.Body)
-		return body, mimeType, errors.New("http status error")
+	body, readErr := io.ReadAll(resp.Body)
+	if readErr != nil {
+		return nil, mimeType, readErr
 	}
+	if resp.StatusCode == 200 {
+		return body, mimeType, nil
+	}
+	return body, mimeType, errors.New("http status error")
 
 }

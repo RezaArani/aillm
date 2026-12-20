@@ -1,0 +1,199 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4.2.2
+      - name: Set up Go
+        uses: actions/setup-go@v5.5.0
+        with:
+          go-version: "1.26.12"
+          cache: true
+      - name: Verify modules
+        run: |
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
+          go mod verify
+      - name: Build
+        run: go build ./...
+
+  unit:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4.2.2
+      - name: Set up Go
+        uses: actions/setup-go@v5.5.0
+        with:
+          go-version: "1.26.12"
+          cache: true
+      - name: Unit tests
+        run: go test -count=1 ./...
+
+  race:
+    name: Race detector
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      redis:
+        image: redis/redis-stack-server:7.4.0-v3
+        ports:
+          - 16379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4.2.2
+      - name: Set up Go
+        uses: actions/setup-go@v5.5.0
+        with:
+          go-version: "1.26.12"
+          cache: true
+      - name: Start password-protected Redis
+        run: |
+          docker run -d --name aillm-redis-pass -p 16380:6379 redis/redis-stack-server:7.4.0-v3
+          for i in $(seq 1 30); do
+            if docker exec aillm-redis-pass redis-cli ping | grep -q PONG; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec aillm-redis-pass redis-cli CONFIG SET requirepass only-secret
+      - name: Race detector
+        env:
+          AILLM_REDIS_INTEGRATION: "1"
+          REDIS_TEST_ADDR: "127.0.0.1:16379"
+          REDIS_TEST_PASSWORD_ADDR: "127.0.0.1:16380"
+          REDIS_TEST_PASSWORD: "only-secret"
+        run: go test -race -count=1 ./...
+
+  vet:
+    name: Static analysis
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4.2.2
+      - name: Set up Go
+        uses: actions/setup-go@v5.5.0
+        with:
+          go-version: "1.26.12"
+          cache: true
+      - name: Vet
+        run: go vet ./...
+
+  vuln:
+    name: Vulnerability scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4.2.2
+      - name: Set up Go
+        uses: actions/setup-go@v5.5.0
+        with:
+          go-version: "1.26.12"
+          cache: true
+      - name: Vulnerability scan
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+          govulncheck ./...
+
+  redis-integration:
+    name: Redis integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      redis:
+        image: redis/redis-stack-server:7.4.0-v3
+        ports:
+          - 16379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4.2.2
+      - name: Set up Go
+        uses: actions/setup-go@v5.5.0
+        with:
+          go-version: "1.26.12"
+          cache: true
+      - name: Start password-protected Redis
+        run: |
+          docker run -d --name aillm-redis-pass -p 16380:6379 redis/redis-stack-server:7.4.0-v3
+          for i in $(seq 1 30); do
+            if docker exec aillm-redis-pass redis-cli ping | grep -q PONG; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec aillm-redis-pass redis-cli CONFIG SET requirepass only-secret
+      - name: Redis integration tests
+        env:
+          AILLM_REDIS_INTEGRATION: "1"
+          REDIS_TEST_ADDR: "127.0.0.1:16379"
+          REDIS_TEST_PASSWORD_ADDR: "127.0.0.1:16380"
+          REDIS_TEST_PASSWORD: "only-secret"
+        run: go test -count=1 -v ./controller -run "RedisIntegration"
+
+  coverage:
+    name: Coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      redis:
+        image: redis/redis-stack-server:7.4.0-v3
+        ports:
+          - 16379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4.2.2
+      - name: Set up Go
+        uses: actions/setup-go@v5.5.0
+        with:
+          go-version: "1.26.12"
+          cache: true
+      - name: Start password-protected Redis
+        run: |
+          docker run -d --name aillm-redis-pass -p 16380:6379 redis/redis-stack-server:7.4.0-v3
+          for i in $(seq 1 30); do
+            if docker exec aillm-redis-pass redis-cli ping | grep -q PONG; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec aillm-redis-pass redis-cli CONFIG SET requirepass only-secret
+      - name: Coverage
+        env:
+          AILLM_REDIS_INTEGRATION: "1"
+          REDIS_TEST_ADDR: "127.0.0.1:16379"
+          REDIS_TEST_PASSWORD_ADDR: "127.0.0.1:16380"
+          REDIS_TEST_PASSWORD: "only-secret"
+        run: |
+          go test -count=1 -coverprofile=coverage.out ./controller/...
+          go tool cover -func=coverage.out

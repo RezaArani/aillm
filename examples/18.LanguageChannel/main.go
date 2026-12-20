@@ -46,8 +46,8 @@ func main() {
 	ch := make(chan string)
 	var w sync.WaitGroup
 
+	w.Add(1)
 	go func() {
-		w.Add(1)
 		_, err := llm.AskLLM(
 			"سلام. چطوری؟",
 			llm.WithLanguageChannel(ch),

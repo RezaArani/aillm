@@ -59,6 +59,8 @@ type MemoryManager struct {
 	memoryMap map[string]Memory // Stores session data with session ID as the key
 	mu        sync.Mutex        // Mutex to prevent concurrent access issues
 	ttl       time.Duration     // Session expiration time duration
+	stopCh    chan struct{}
+	stopOnce  sync.Once
 }
 
 // NewMemoryManager creates and initializes a new MemoryManager with a specified TTL (Time-To-Live).
@@ -75,9 +77,22 @@ func NewMemoryManager(ttlMinutes int) *MemoryManager {
 	m := &MemoryManager{
 		memoryMap: make(map[string]Memory),                 // Initialize memory map
 		ttl:       time.Duration(ttlMinutes) * time.Minute, // Set TTL duration
+		stopCh:    make(chan struct{}),
 	}
 	go m.cleanupExpiredSessions() // Start the cleanup routine in the background
 	return m
+}
+
+// Stop ends the background session cleanup goroutine.
+func (m *MemoryManager) Stop() {
+	if m == nil {
+		return
+	}
+	m.stopOnce.Do(func() {
+		if m.stopCh != nil {
+			close(m.stopCh)
+		}
+	})
 }
 
 // AddMemory adds or updates a session's memory in the memory map.
@@ -135,14 +150,19 @@ func (m *MemoryManager) cleanupExpiredSessions() {
 
 	ticker := time.NewTicker(10 * time.Minute) // Run cleanup every 10 minutes
 	defer ticker.Stop()
-	for range ticker.C {
-		m.mu.Lock()
-		for sessionID, mem := range m.memoryMap {
-			// Check if the session has expired based on the TTL
-			if time.Since(mem.MemoryStartTime) > m.ttl {
-				delete(m.memoryMap, sessionID) // Remove expired session
+	for {
+		select {
+		case <-m.stopCh:
+			return
+		case <-ticker.C:
+			m.mu.Lock()
+			for sessionID, mem := range m.memoryMap {
+				// Check if the session has expired based on the TTL
+				if time.Since(mem.MemoryStartTime) > m.ttl {
+					delete(m.memoryMap, sessionID) // Remove expired session
+				}
 			}
+			m.mu.Unlock()
 		}
-		m.mu.Unlock()
 	}
 }
