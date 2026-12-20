@@ -267,6 +267,8 @@ type LLMContainer struct {
 	ShowWarnings                        bool                  // Mute warnings
 	HelperLLMClient                     LLMClient             // Optional AI model client for internal helper tasks
 	HelperModel                         string                // Optional model name override for internal helper tasks
+	SecurityModel                       string                // Optional model name override for security checks
+	MemoryModel                         string                // Optional model name override for memory summarization
 	// Cached regex patterns for performance optimization
 	htmlRegex     *regexp.Regexp
 	spacesRegex   *regexp.Regexp

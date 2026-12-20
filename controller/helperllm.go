@@ -51,6 +51,37 @@ func (llm *LLMContainer) helperCallOptions(callHelperModel string, opts []llms.C
 	return opts
 }
 
+// resolvedSecurityModel returns the model override for security checks.
+// SecurityModel wins over HelperModel. An empty result keeps the helper client model.
+func (llm *LLMContainer) resolvedSecurityModel(callHelperModel string) string {
+	if callHelperModel != "" {
+		return callHelperModel
+	}
+	if llm != nil && llm.SecurityModel != "" {
+		return llm.SecurityModel
+	}
+	return llm.resolvedHelperModel("")
+}
+
+// resolvedMemoryModel returns the model override for memory summarization.
+// MemoryModel wins over HelperModel. An empty result keeps the helper client model.
+func (llm *LLMContainer) resolvedMemoryModel(callHelperModel string) string {
+	if callHelperModel != "" {
+		return callHelperModel
+	}
+	if llm != nil && llm.MemoryModel != "" {
+		return llm.MemoryModel
+	}
+	return llm.resolvedHelperModel("")
+}
+
+func (llm *LLMContainer) securityCallOptions(callHelperModel string, opts []llms.CallOption) []llms.CallOption {
+	if model := llm.resolvedSecurityModel(callHelperModel); model != "" {
+		opts = append(opts, llms.WithModel(model))
+	}
+	return opts
+}
+
 func (llm *LLMContainer) newHelperLLMClient() (llms.Model, error) {
 	client := llm.helperLLMClient()
 	return client.NewLLMClient()
@@ -84,7 +115,7 @@ func (llm *LLMContainer) summarizeConversation(ctx context.Context, prevConversa
 	options := []LLMCallOption{
 		llm.WithExactPrompt(persistentMemorySummarizePrompt + prevConversation),
 		llm.WithAllowHallucinate(true),
-		llm.withHelperLLMTask(helperModel),
+		llm.withHelperLLMTask(llm.resolvedMemoryModel(helperModel)),
 	}
 	if streamingFunc != nil {
 		options = append(options, llm.WithStreamingFunc(streamingFunc))

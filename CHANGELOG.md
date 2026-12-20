@@ -1,5 +1,28 @@
 # Changelog
 
+## v1.3.3 - 2026-12-20
+
+### Added
+- `LLMContainer.SecurityModel` to override the model used for security checks.
+- `LLMContainer.MemoryModel` to override the model used for persistent-memory summarization.
+- `LLMContainer.IsQuerySafeWithContext` to run the existing security check with a caller-supplied context.
+
+### Changed
+- Security checks use `SecurityModel` when it is set.
+- Persistent-memory summarization uses `MemoryModel` when it is set.
+- Language detection continues to use `HelperModel`.
+- Empty `SecurityModel` and `MemoryModel` values fall back to `HelperModel`, then to the helper or main client model.
+
+### Compatibility
+- Existing `LLMContainer` keyed literals keep compiling. The new fields are optional.
+- If `SecurityModel` and `MemoryModel` are unset, helper tasks keep the v1.3.2 `HelperModel` behavior.
+- If no helper client or model is configured, helper tasks continue to use the main `LLMClient` and its configured model.
+- `WithHelperModel` still overrides helper tasks on a single `AskLLM` call, including security checks and memory summarization.
+- `WithCustomModel` still affects the user-facing answer call only.
+- `IsQuerySafe` remains available and keeps the same return values.
+- Helper-model failures are returned to the caller. AILLM does not fall back to the answer model.
+- Redis formats, embedding behavior, search ranking, and answer streaming are unchanged.
+
 ## v1.3.2 - 2026-12-20
 
 ### Added

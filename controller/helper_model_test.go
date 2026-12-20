@@ -331,3 +331,35 @@ func TestOpenAICompatibleHelperModelNameOverride(t *testing.T) {
 		t.Fatalf("answer model = %q, want deepinfra-answer-override", models[1])
 	}
 }
+
+func TestIndependentSecurityAndMemoryModels(t *testing.T) {
+	client := &mockLLMClient{responses: []*llms.ContentResponse{
+		textResponse("1"),
+		textResponse("summary-from-memory"),
+	}}
+	llm := newAskLLMContainer(client)
+	llm.HelperModel = "language-model"
+	llm.SecurityModel = "security-model"
+	llm.MemoryModel = "memory-model"
+
+	safe, _, _, err := llm.IsQuerySafeWithContext(context.Background(), "hello", false)
+	if err != nil {
+		t.Fatalf("IsQuerySafeWithContext() error = %v", err)
+	}
+	if !safe {
+		t.Fatal("expected safe query")
+	}
+
+	summary, err := llm.summarizeConversation(context.Background(), "User: hello\nAssistant: hi\n", "", nil)
+	if err != nil {
+		t.Fatalf("summarizeConversation() error = %v", err)
+	}
+	if summary != "summary-from-memory" {
+		t.Fatalf("summary = %q", summary)
+	}
+
+	models := mockCallModels(client)
+	if len(models) != 2 || models[0] != "security-model" || models[1] != "memory-model" {
+		t.Fatalf("independent helper models = %#v", models)
+	}
+}

@@ -101,7 +101,7 @@ Not every OpenAI-compatible provider implements every OpenAI parameter. When `Wi
 ### Helper model for internal tasks
 `LLMContainer` can use a separate model for internal helper tasks: security checks, language detection, and persistent-memory summarization. The user-facing answer still uses `LLMClient`, unless the caller sets `WithCustomModel`.
 
-If `HelperLLMClient` and `HelperModel` are unset, helper tasks keep using the main `LLMClient` and its configured model. That preserves existing behavior.
+If `HelperLLMClient`, `HelperModel`, `SecurityModel`, and `MemoryModel` are unset, helper tasks keep using the main `LLMClient` and its configured model. That preserves existing behavior.
 
 ```go
 answerClient := &aillm.OpenAIController{
@@ -130,11 +130,24 @@ llm := aillm.LLMContainer{
 	LLMClient:       answerClient,
 	HelperLLMClient: helperClient, // optional dedicated helper client
 	HelperModel:     "meta-llama/Meta-Llama-3.1-8B-Instruct", // optional model-name override
+	SecurityModel:   "meta-llama/Meta-Llama-3.1-8B-Instruct", // optional security-check model
+	MemoryModel:     "meta-llama/Meta-Llama-3.1-8B-Instruct", // optional memory-summarization model
 	Embedder:        embeddingClient,
 }
 ```
 
 `HelperModel` can also be set without a second client. In that case helper tasks reuse `LLMClient` and send the helper model name on those requests. This works with OpenAI-compatible providers, including DeepInfra, so a smaller non-reasoning chat model can handle helper tasks while the answer model remains a larger reasoning model.
+
+`SecurityModel` and `MemoryModel` are optional per-task overrides. When `SecurityModel` is set, security checks use that model name. When `MemoryModel` is set, persistent-memory summarization uses that model name. Language detection continues to use `HelperModel`. Empty `SecurityModel` or `MemoryModel` values fall back to `HelperModel`, then to the helper or main client model.
+
+Model selection for security checks and memory summarization is:
+
+1. `WithHelperModel` on the current `AskLLM` call
+2. `SecurityModel` or `MemoryModel`
+3. `HelperModel`
+4. The helper client model, or the main `LLMClient` model when no helper client is set
+
+`IsQuerySafe` and `IsQuerySafeWithContext` use the same security-model fallback. They do not take a per-call `WithHelperModel` value. Use `IsQuerySafeWithContext` when cancellation or deadlines are required.
 
 `WithCustomModel` continues to override the answer call only. Use `WithHelperModel` when a single `AskLLM` call needs a different helper model. If a helper-model call fails, AILLM returns that error and does not fall back to the answer model.
 
@@ -361,6 +374,7 @@ func main() {
 - Retrieved documents are inserted into the prompt as context and can still contain prompt-injection text.
 - Redis credentials in connection URLs are encoded, but Redis passwords and API tokens must still be kept out of logs.
 - `AskLLM` uses `context.Background()`. Use `AskLLMWithContext` when cancellation or deadlines are required.
+- `IsQuerySafe` uses `context.Background()`. Use `IsQuerySafeWithContext` when cancellation or deadlines are required.
 - Legacy tool handlers use `func(interface{}) (string, error)` and cannot observe context cancellation.
 - Call `Close` only after in-flight work has stopped. Concurrent `Close` and `AskLLM` is not supported.
 - `LLMContainer` is copied by value in existing examples. Call `Close` on the original container. Closing a copy closes the shared Redis client.
@@ -375,6 +389,11 @@ Real-provider checks are opt-in and must use environment variables such as `APIT
 - Implement **parallelism** to optimize processing efficiency.
 - Enhance the chatbot integration by supporting additional LLM models.
 - Dockerized version with Reset Service and Websocket web server.
+
+### 📢 Recent Updates in v1.3.3
+* **Independent helper models** - `SecurityModel` and `MemoryModel` can override the model used for security checks and memory summarization
+* **Helper fallback preserved** - Empty `SecurityModel` and `MemoryModel` values still use `HelperModel`, then the helper or main client model
+* **Context-aware safety check** - `IsQuerySafeWithContext` runs the same prompt-based security check with a caller-supplied context
 
 ### 📢 Recent Updates in v1.3.2
 * **Helper model** - `HelperLLMClient`, `HelperModel`, and `WithHelperModel` let security checks, language detection, and memory summarization run on a smaller model while answers keep using the main or custom answer model

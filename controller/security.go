@@ -11,6 +11,10 @@ func (llm *LLMContainer) IsQuerySafe(Query string, debug bool) (bool, TokenUsage
 	return llm.isQuerySafe(context.Background(), Query, debug, "")
 }
 
+func (llm *LLMContainer) IsQuerySafeWithContext(ctx context.Context, Query string, debug bool) (bool, TokenUsage, string, error) {
+	return llm.isQuerySafe(ctx, Query, debug, "")
+}
+
 func (llm *LLMContainer) isQuerySafe(ctx context.Context, Query string, debug bool, helperModel string) (bool, TokenUsage, string, error) {
 	ctx = ensureContext(ctx)
 	llmclient, err := llm.newHelperLLMClient()
@@ -30,7 +34,7 @@ func (llm *LLMContainer) isQuerySafe(ctx context.Context, Query string, debug bo
 				strings.Replace(prompt, "{{User query}}", Query, 1),
 			),
 		},
-		llm.helperCallOptions(helperModel, []llms.CallOption{
+		llm.securityCallOptions(helperModel, []llms.CallOption{
 			llms.WithStreamingFunc(func(ctx context.Context, chunk []byte) error {
 				tokenReport.OutputTokens++
 				return nil
