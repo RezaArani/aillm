@@ -73,7 +73,10 @@ func TestEscapeRedisSearchQuery(t *testing.T) {
 		{in: "hello", want: "hello"},
 		{in: "foo:bar", want: `foo\:bar`},
 		{in: "a/b", want: `a\/b`},
-		{in: "user@example.com", want: `user\@example.com`},
+		{in: "user@example.com", want: `user\@example\.com`},
+		{in: "<", want: `\<`},
+		{in: ">", want: `\>`},
+		{in: "hello>", want: `hello\>`},
 	}
 	for _, tt := range tests {
 		if got := llm.escapeRedisSearchQuery(tt.in); got != tt.want {

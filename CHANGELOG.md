@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.3.4 - 2026-12-21
+
+### Fixed
+- Redis lexical search now escapes remaining FT.SEARCH syntax characters in user tokens, including `<` and `>`.
+- User queries may include `<`, `>`, and other punctuation. Lexical search treats those characters as token separators so the surrounding words can still match.
+- Hybrid and semantic search fall back to vector results when lexical search fails.
+
 ## v1.3.3 - 2026-12-20
 
 ### Added

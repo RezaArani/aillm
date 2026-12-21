@@ -17,10 +17,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
+	"log"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/tmc/langchaingo/embeddings"
 	"github.com/tmc/langchaingo/schema"
@@ -250,20 +251,26 @@ func (llm *LLMContainer) hybridSearch(ctx context.Context, prefix, searchQuery s
 	}
 
 	// Perform vector similarity search
-	vectorResults, err := llm.performVectorSearch(ctx, prefix, searchQuery, config.MaxResults, config.MinVectorScore)
+	vectorResults, err := hybridVectorSearchFn(llm, ctx, prefix, searchQuery, config.MaxResults, config.MinVectorScore)
 	if err != nil {
 		return nil, fmt.Errorf("vector search failed: %v", err)
 	}
 
-	// Perform lexical search
-	lexicalResults, err := llm.performLexicalSearch(ctx, prefix, searchQuery, config.MaxResults, config.MinLexicalScore)
+	// Perform lexical search. A lexical failure must not discard successful vector hits.
+	lexicalResults, err := hybridLexicalSearchFn(llm, ctx, prefix, searchQuery, config.MaxResults, config.MinLexicalScore)
 	if err != nil {
-		return nil, fmt.Errorf("lexical search failed: %v", err)
+		log.Printf("lexical search failed, continuing with vector results: %v", err)
+		lexicalResults = nil
 	}
 
 	hybridResults := llm.rankHybridResults(vectorResults, lexicalResults, config)
 	return documentsFromHybridResults(hybridResults, rowCount), nil
 }
+
+// hybridVectorSearchFn and hybridLexicalSearchFn default to the production search
+// methods. Tests may replace them to simulate search outcomes without Redis.
+var hybridVectorSearchFn = (*LLMContainer).performVectorSearch
+var hybridLexicalSearchFn = (*LLMContainer).performLexicalSearch
 
 // rankHybridResults converts distances to similarities, normalizes lexical scores,
 // combines the two result sets, and sorts by HybridScore descending.
@@ -395,28 +402,7 @@ func (llm *LLMContainer) performLexicalSearch(ctx context.Context, prefix, searc
 	}
 
 	// Perform FT.SEARCH query for lexical search
-	// Search in both content and title fields
-	keywords := []string{}
-	lines := strings.Split(searchQuery, "\n")
-	for _, line := range lines {
-		// Split the text into words using whitespace and common delimiters
-		re := regexp.MustCompile(`[ ,\.]+`)
-		words := re.Split(line, -1)
-		for _, word := range words {
-			if len(word) > 2 {
-				keywords = append(keywords, llm.escapeRedisSearchQuery(word))
-			}
-		}
-	}
-
-	// Build the final search query using OR logic
-	finalSearchQuery := ""
-	for i, keyword := range keywords {
-		if i > 0 {
-			finalSearchQuery += " | "
-		}
-		finalSearchQuery += fmt.Sprintf("(@content:*%s*)", keyword)
-	}
+	finalSearchQuery := llm.buildLexicalSearchQuery(searchQuery)
 
 	// If no valid keywords found, return empty results
 	if finalSearchQuery == "" {
@@ -481,12 +467,65 @@ func (llm *LLMContainer) createTextIndex(ctx context.Context, indexName, prefix 
 	return err
 }
 
+// buildLexicalSearchQuery turns user text into a Redis FT.SEARCH expression.
+// Punctuation in the user text is treated as a token separator so characters such
+// as < and > can appear in the query without becoming Redis syntax. Remaining
+// token text is escaped, and the field wrappers and OR joiners stay intact.
+func (llm *LLMContainer) buildLexicalSearchQuery(searchQuery string) string {
+	keywords := []string{}
+	for _, word := range lexicalSearchTokens(searchQuery) {
+		if len(word) > 2 {
+			keywords = append(keywords, llm.escapeRedisSearchQuery(word))
+		}
+	}
+
+	finalSearchQuery := ""
+	for i, keyword := range keywords {
+		if i > 0 {
+			finalSearchQuery += " | "
+		}
+		finalSearchQuery += fmt.Sprintf("(@content:*%s*)", keyword)
+	}
+	return finalSearchQuery
+}
+
+// lexicalSearchTokens keeps letters, digits, and underscores, matching Redis TEXT
+// tokenization more closely than leaving punctuation inside wildcard terms.
+func lexicalSearchTokens(searchQuery string) []string {
+	var token strings.Builder
+	tokens := make([]string, 0)
+	flush := func() {
+		if token.Len() == 0 {
+			return
+		}
+		tokens = append(tokens, token.String())
+		token.Reset()
+	}
+	for _, r := range searchQuery {
+		if isLexicalSearchTokenRune(r) {
+			token.WriteRune(r)
+			continue
+		}
+		flush()
+	}
+	flush()
+	return tokens
+}
+
+func isLexicalSearchTokenRune(r rune) bool {
+	return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
 // escapeRedisSearchQuery escapes special characters for Redis FT.SEARCH
 func (llm *LLMContainer) escapeRedisSearchQuery(query string) string {
 	// Replace special characters that have meaning in Redis FT.SEARCH
 	// We need to escape these characters to prevent syntax errors
 	replacements := map[string]string{
 		"\\": "\\\\", // Backslash must be escaped first
+		",":  "\\,",
+		".":  "\\.",
+		"<":  "\\<",
+		">":  "\\>",
 		"@":  "\\@",
 		"(":  "\\(",
 		")":  "\\)",
@@ -512,6 +551,7 @@ func (llm *LLMContainer) escapeRedisSearchQuery(query string) string {
 		"'":  "\\'",
 		"\"": "\\\"",
 		"/":  "\\/", // Forward slash should also be escaped
+		"`":  "\\`",
 	}
 
 	escaped := query
